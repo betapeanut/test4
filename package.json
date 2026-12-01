@@ -1,0 +1,20 @@
+{
+  "name": "pinokionet",
+  "version": "0.1.0",
+  "bin": {
+    "pinokionet": "cli.js"
+  },
+  "scripts": {
+    "start": "node cli.js"
+  },
+  "files": [
+    "cli.js"
+  ],
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/betapeanut/test4.git"
+  },
+  "dependencies": {
+    "pinokiod": "8.4.3"
+  }
+}
