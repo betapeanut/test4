@@ -30,7 +30,8 @@ echo "$((SECONDS - start))" > "$artifact/scratch-seconds.txt"
 "$source_home/bin/homebrew/opt/gettext/bin/gettext" --version
 
 "$prefix/bin/conda" list --prefix "$prefix" --no-pip --explicit --sha256 > "$artifact/explicit.txt"
-"$prefix/bin/python" -I -B - "$artifact" "$recipe" <<'PY'
+extractor="$(dirname "$CONSTRUCTOR_EXE")/micromamba"
+"$prefix/bin/python" -I -B - "$artifact" "$recipe" "$extractor" <<'PY'
 import hashlib
 import json
 import os
@@ -41,7 +42,7 @@ import sys
 from pathlib import Path
 from conda.history import History
 
-artifact, recipe = map(Path, sys.argv[1:])
+artifact, recipe, extractor = map(Path, sys.argv[1:])
 prefix = Path(sys.prefix)
 explicit = artifact / 'explicit.txt'
 rows = [s for s in explicit.read_text().splitlines() if s and not s.startswith('#')]
@@ -62,16 +63,26 @@ shutil.copyfile(prefix / 'conda-meta/pinned', recipe / 'pinned')
 requested = History(str(prefix)).get_requested_specs_map()
 if not requested:
     sys.exit('No requested packages found in the source history.')
+# Include the extractor's notices as shipped by its conda-forge package. Its
+# static dependencies have their own notices and nested directories.
+record, = (extractor.parent.parent / 'conda-meta').glob('micromamba-[0-9]*.json')
+licenses = Path(json.loads(record.read_text())['link']['source']) / 'info/licenses'
+if not (licenses / 'mamba/LICENSE').is_file():
+    sys.exit('Missing micromamba distribution licenses.')
+extras = [{'pinned': 'conda-meta/pinned'}]
+for notice in sorted(licenses.rglob('*')):
+    if notice.is_file():
+        extras.append({str(notice): 'share/licenses/bootstrap-extractor/' + str(notice.relative_to(licenses))})
 config = {
     'name': 'Bootstrap', 'version': os.environ['PINOKIONET_VERSION'],
     'installer_type': 'sh', 'installer_filename': 'bootstrap.sh',
     'channels': ['conda-forge'], 'condarc': {'channels': ['conda-forge']},
     'environment_file': str(explicit), 'user_requested_specs': sorted(map(str, requested.values())),
-    'extra_files': [{'pinned': 'conda-meta/pinned'}],
+    'extra_files': extras,
     'initialize_conda': False, 'register_envs': False,
 }
 (recipe / 'construct.yaml').write_text(json.dumps(config, indent=2) + '\n')
 PY
 
-HOME="$profile" CONDA_EXE="$prefix/bin/conda" "$CONSTRUCTOR_EXE" --output-dir "$artifact" "$recipe"
+HOME="$profile" CONDA_EXE="$prefix/bin/conda" "$CONSTRUCTOR_EXE" --conda-exe "$extractor" --output-dir "$artifact" "$recipe"
 (cd "$artifact" && shasum -a 256 bootstrap.sh explicit.txt scratch-seconds.txt *.whl > SHA256SUMS)
