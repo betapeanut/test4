@@ -9,7 +9,7 @@ profile="$PILOT_DIR/source-profile"
 recipe="$PILOT_DIR/recipe"
 prefix="$source_home/bin/miniforge"
 mkdir -p "$artifact"
-mkdir "$source_home" "$profile" "$recipe"
+mkdir "$source_home" "$profile" "$recipe" "$profile/brew-tmp"
 
 # Keep the runner's Pinokio settings, credentials and Conda environment out of setup.
 # The same check used by the Brew module avoids opening a GUI installer in CI.
@@ -21,12 +21,13 @@ detectCommandLineTools().then(status => {
 JS
 start=$SECONDS
 env -i HOME="$profile" PATH="$PATH" SHELL=/bin/bash USER="$(id -un)" LANG=en_US.UTF-8 \
-  TMPDIR="${TMPDIR:-/tmp}" CI=true PINOKIO_HOME="$source_home" PINOKIO_SETUP_MODE=dev \
+  TMPDIR="${TMPDIR:-/tmp}" HOMEBREW_TEMP="$profile/brew-tmp" CI=true PINOKIO_HOME="$source_home" PINOKIO_SETUP_MODE=dev \
   node "$PINOKIOD_ROOT/script/install-mode.js" > "$PILOT_DIR/scratch-install.log" 2>&1 || {
     tail -n 100 "$PILOT_DIR/scratch-install.log" >&2
     exit 1
   }
 echo "$((SECONDS - start))" > "$artifact/scratch-seconds.txt"
+"$source_home/bin/homebrew/opt/gettext/bin/gettext" --version
 
 "$prefix/bin/conda" list --prefix "$prefix" --no-pip --explicit --sha256 > "$artifact/explicit.txt"
 "$prefix/bin/python" -I -B - "$artifact" "$recipe" <<'PY'

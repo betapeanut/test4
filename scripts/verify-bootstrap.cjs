@@ -151,7 +151,7 @@ function verify() {
     // HOME belongs only to this child process and its tools. The invoking
     // account's profile, package caches, and stored Pinokio home stay separate.
     const env = {
-      ...preserved, HOME: profile, TMPDIR: temp, XDG_CACHE_HOME: path.join(profile, '.cache'),
+      ...preserved, HOME: profile, TMPDIR: temp, HOMEBREW_TEMP: temp, XDG_CACHE_HOME: path.join(profile, '.cache'),
       XDG_CONFIG_HOME: path.join(profile, '.config'), XDG_DATA_HOME: path.join(profile, '.local/share'),
       PINOKIOD_ROOT: pkg, PILOT_DIR: pilot, PILOT_RESULT: report,
       PINOKIO_HOME: selectedHome, PINOKIO_SETUP_MODE: 'dev', PINOKIO_FS_LINK: '0', PINOKIO_CUDA: '0',
@@ -168,6 +168,7 @@ function verify() {
       const start = performance.now()
       run(process.execPath, [__filename, 'finish'], { cwd: trial, env })
       result.remainingDevSetupSeconds = elapsed(start)
+      run(path.join(selectedHome, 'bin/homebrew/opt/gettext/bin/gettext'), ['--version'], { env })
       assert(before.equals(fs.readFileSync(history)), 'Conda history changed during dev completion')
       run(process.execPath, [__filename, 'check-lock'], { cwd: trial, env: offline })
       result.localFullSetupSeconds = Math.round((result.condaRestoreSeconds + result.remainingDevSetupSeconds) * 100) / 100
