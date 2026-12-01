@@ -1,0 +1,77 @@
+name: macOS bootstrap
+
+on: workflow_dispatch
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    runs-on: macos-15
+    timeout-minutes: 90
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+      - name: Install the published release
+        run: bash scripts/install-release.sh
+      - name: Install packaging tools
+        id: tools
+        uses: mamba-org/setup-micromamba@v2
+        with:
+          environment-name: builder
+          create-args: >-
+            -c conda-forge python=3.12 constructor=3.17.3 conda-standalone=26.10.0
+          init-shell: none
+          generate-run-shell: false
+      - name: Run first-time setup and build the installer
+        env:
+          CONSTRUCTOR_EXE: ${{ steps.tools.outputs.environment-path }}/bin/constructor
+        run: bash scripts/build-bootstrap.sh
+      - uses: actions/upload-artifact@v4
+        with:
+          name: macos-arm64-bootstrap
+          path: ${{ runner.temp }}/bootstrap-pilot/artifact
+          compression-level: 0
+          if-no-files-found: error
+          retention-days: 7
+
+  verify:
+    needs: build
+    runs-on: macos-15
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+      - name: Install the published release
+        run: bash scripts/install-release.sh
+      - uses: actions/download-artifact@v4
+        with:
+          name: macos-arm64-bootstrap
+          path: ${{ runner.temp }}/bootstrap-pilot/artifact
+      - name: Restore into two fresh homes
+        run: node scripts/verify-bootstrap.cjs
+      - name: Report setup times
+        run: |
+          node - >> "$GITHUB_STEP_SUMMARY" <<'JS'
+          const fs = require('node:fs')
+          const dir = process.env.PILOT_DIR
+          const [first, second] = require(dir + '/verify-report.json').results
+          const scratch = fs.readFileSync(dir + '/artifact/scratch-seconds.txt', 'utf8').trim()
+          console.log('| Setup on Apple Silicon | Seconds |\n| --- | ---: |')
+          for (const [label, seconds] of [
+            ['Fresh dev setup', scratch],
+            ['First home, Conda restore', first.condaRestoreSeconds],
+            ['First home, remaining dev setup', first.remainingDevSetupSeconds],
+            ['First home, total using downloaded installer', first.localFullSetupSeconds],
+            ['Second home, Conda restore', second.condaRestoreSeconds]
+          ]) console.log(`| ${label} | ${seconds} |`)
+          console.log('\nTimes exclude npm installation, artifact transfer, and verification probes.')
+          JS
