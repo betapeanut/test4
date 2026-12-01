@@ -1,0 +1,126 @@
+name: Build macOS installer
+
+on:
+  workflow_call:
+    inputs:
+      version:
+        type: string
+        required: true
+
+env:
+  PINOKIONET_VERSION: ${{ inputs.version }}
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    runs-on: macos-15
+    timeout-minutes: 90
+    outputs:
+      artifact-id: ${{ steps.bundle.outputs.artifact-id }}
+      digest: ${{ steps.bundle.outputs.artifact-digest }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+      - name: Install the published release
+        run: bash scripts/install-release.sh
+      - name: Install packaging tools
+        id: tools
+        uses: mamba-org/setup-micromamba@v2
+        with:
+          environment-name: builder
+          create-args: >-
+            -c conda-forge python=3.12 constructor=3.17.3 conda-standalone=26.10.0 micromamba=2.10.0=0
+          init-shell: none
+          generate-run-shell: false
+      - name: Run first-time setup and build the installer
+        env:
+          CONSTRUCTOR_EXE: ${{ steps.tools.outputs.environment-path }}/bin/constructor
+        run: bash scripts/build-bootstrap.sh
+      - uses: actions/upload-artifact@v4
+        id: bundle
+        with:
+          name: macos-arm64-bootstrap-${{ inputs.version }}
+          path: ${{ runner.temp }}/bootstrap-pilot/artifact
+          compression-level: 0
+          if-no-files-found: error
+          retention-days: 7
+
+  verify:
+    needs: build
+    runs-on: macos-15
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+      - name: Install the published release
+        run: bash scripts/install-release.sh
+      - uses: actions/download-artifact@v4
+        with:
+          name: macos-arm64-bootstrap-${{ inputs.version }}
+          path: ${{ runner.temp }}/bootstrap-pilot/artifact
+      - name: Restore into two fresh homes
+        run: node scripts/verify-bootstrap.cjs
+      - name: Report setup times
+        run: |
+          node - >> "$GITHUB_STEP_SUMMARY" <<'JS'
+          const fs = require('node:fs')
+          const dir = process.env.PILOT_DIR
+          const [first, second] = require(dir + '/verify-report.json').results
+          const scratch = fs.readFileSync(dir + '/artifact/scratch-seconds.txt', 'utf8').trim()
+          console.log('| Setup on Apple Silicon | Seconds |\n| --- | ---: |')
+          for (const [label, seconds] of [
+            ['Fresh dev setup', scratch],
+            ['First home, Conda restore', first.condaRestoreSeconds],
+            ['First home, remaining dev setup', first.remainingDevSetupSeconds],
+            ['First home, total using downloaded installer', first.localFullSetupSeconds],
+            ['Second home, Conda restore', second.condaRestoreSeconds]
+          ]) console.log(`| ${label} | ${seconds} |`)
+          console.log('\nTimes exclude npm installation, artifact transfer, and verification probes.')
+          JS
+
+  publish:
+    needs: [build, verify]
+    runs-on: ubuntu-latest
+    permissions:
+      actions: read
+      contents: write
+    steps:
+      - name: Publish the verified ZIP to the versioned release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+          ARTIFACT_ID: ${{ needs.build.outputs.artifact-id }}
+          ARTIFACT_DIGEST: ${{ needs.build.outputs.digest }}
+        run: |
+          tag="v$PINOKIONET_VERSION"
+          asset=macos-arm64-bootstrap.zip
+          gh api "repos/$GH_REPO/actions/artifacts/$ARTIFACT_ID/zip" > "$asset"
+          echo "${ARTIFACT_DIGEST#sha256:}  $asset" | sha256sum --check
+
+          release=$(gh api --paginate --slurp "repos/$GH_REPO/releases?per_page=100" |
+            jq -c --arg tag "$tag" '[.[][] | select(.tag_name == $tag)][0]')
+          if [[ "$release" == null ]]; then
+            gh release create "$tag" "$asset" --target "$GITHUB_SHA" --title "$tag" --notes ""
+          elif jq -e '.draft' <<< "$release" > /dev/null; then
+            # Resume a bot-created draft left by an interrupted upload.
+            jq -e '.author.login == "github-actions[bot]"' <<< "$release" > /dev/null
+            gh release upload "$tag" "$asset" --clobber
+            gh release edit "$tag" --draft=false
+          elif ! jq -e --arg name "$asset" 'any(.assets[]; .name == $name and .state == "uploaded" and .size > 0)' <<< "$release" > /dev/null; then
+            # GitHub can leave an empty asset after a failed upload.
+            incomplete=$(jq -r --arg name "$asset" '.assets[] | select(.name == $name) | .id' <<< "$release")
+            if [[ -n "$incomplete" ]]; then
+              gh api --method DELETE "repos/$GH_REPO/releases/assets/$incomplete"
+            fi
+            gh release upload "$tag" "$asset"
+          fi
