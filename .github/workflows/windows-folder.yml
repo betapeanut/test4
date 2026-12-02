@@ -1,0 +1,48 @@
+name: Windows folder selection and verified download
+on:
+  push:
+    branches: [verification/windows-folder]
+permissions:
+  actions: read
+  contents: read
+jobs:
+  folder:
+    runs-on: windows-2022
+    timeout-minutes: 55
+    steps:
+      - uses: actions/checkout@v4
+        with: {persist-credentials: false}
+      - uses: actions/setup-node@v4
+        with: {node-version: 22}
+      - uses: actions/setup-python@v5
+        with: {python-version: '3.12'}
+      - name: Select the Windows candidate from the producing run
+        env:
+          GH_TOKEN: ${{ github.token }}
+          PRODUCER: '46798241658'
+        shell: bash
+        run: |
+          node --input-type=module <<'JS'
+          import fs from 'node:fs/promises'
+          import path from 'node:path'
+          import {setTimeout as sleep} from 'node:timers/promises'
+          const source='https://api.github.com/repos/'+process.env.GITHUB_REPOSITORY+'/actions'
+          const headers={Authorization:'Bearer '+process.env.GH_TOKEN,'User-Agent':'native-home-test',Accept:'application/vnd.github+json'}
+          for (let attempt=0;attempt<100;attempt++) {
+            const response=await fetch(source+'/runs/'+process.env.PRODUCER+'/artifacts',{headers})
+            if (!response.ok) throw Error('Artifact lookup '+response.status)
+            const asset=(await response.json()).artifacts.find(a=>a.name==='native-home-windows-2022' && !a.expired)
+            if (asset) {
+              const blob=await fetch(source+'/artifacts/'+asset.id+'/zip',{headers,redirect:'manual'})
+              if (blob.status!==302 || !/^sha256:[0-9a-f]{64}$/.test(asset.digest)) throw Error('Invalid candidate')
+              await fs.writeFile(path.join(process.env.RUNNER_TEMP,'transfer.json'),JSON.stringify({download:blob.headers.get('location'),sha256:asset.digest.slice(7),bytes:asset.size_in_bytes}))
+              console.log('Verified download candidate',asset.id,asset.digest,asset.size_in_bytes)
+              process.exit(0)
+            }
+            await sleep(15000)
+          }
+          throw Error('Windows candidate was not uploaded')
+          JS
+      - name: Add and switch drives and select the prebuilt download as a standard Windows user
+        shell: powershell
+        run: .\scripts\standard-receiver.ps1

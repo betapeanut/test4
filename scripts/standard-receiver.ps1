@@ -8,7 +8,7 @@ $other = Join-Path $env:PUBLIC "Documents\pinokio-receiver-$env:GITHUB_RUN_ID"
 New-Item -ItemType Directory -Path $work,$other | Out-Null
 Copy-Item -Recurse ".\scripts" "$work\scripts"
 Copy-Item ".\package.json" "$work\package.json"
-Move-Item "$env:RUNNER_TEMP\native-receiver\asset" "$work\asset"
+Move-Item "$env:RUNNER_TEMP\transfer.json" "$work\ticket.json"
 $python = (Get-Command python.exe).Source
 $node = Split-Path (Get-Command node.exe).Source
 $body = @"
@@ -22,7 +22,7 @@ if (`$principal.IsInRole([Security.Principal.WindowsBuiltInRole]::Administrator)
 Write-Output ('Receiver account ' + [Security.Principal.WindowsIdentity]::GetCurrent().Name)
 & '$python' '$work\scripts\probe-native.py' receiver
 if (`$LASTEXITCODE) { exit `$LASTEXITCODE }
-& '$python' '$work\scripts\probe-bundle.py' verify
+& '$python' '$work\scripts\consumer\run.py'
 if (`$LASTEXITCODE) { exit `$LASTEXITCODE }
 Set-Content '$work\verified.txt' 'passed'
 exit 0
