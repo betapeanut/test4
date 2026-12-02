@@ -98,6 +98,8 @@ def rewrite(data, kind, mapping):
         value = msgpack.unpackb(data, raw=False, strict_map_key=False)
         return msgpack.packb(transform(value, mapping), use_bin_type=True)
     uris = {Path(old).as_uri(): Path(new).as_uri() for old, new in mapping.items()}
+    if kind == 'json':
+        mapping = {json.dumps(old)[1:-1]: json.dumps(new, ensure_ascii=False)[1:-1] for old, new in mapping.items()}
     return replace(data, {**mapping, **uris})
 
 
@@ -229,7 +231,7 @@ def capture(home, calibration, artifact, roots):
                 elif data[:4] in MACH:
                     content = 'macho'
                 elif b'\x00' not in data or name.startswith('bin/homebrew/cache/tool-selection/'):
-                    content = 'text'
+                    content = 'json' if name.endswith('.json') else 'text'
                 else:
                     raise ValueError(f'Unrecognized binary containing a build path: {name}')
             entry['content'] = content
@@ -247,10 +249,14 @@ def capture(home, calibration, artifact, roots):
 
 
 def remove(p):
-    if p.is_symlink() or not p.is_dir():
-        p.unlink(missing_ok=True)
-    else:
+    try:
+        mode = p.lstat().st_mode
+    except FileNotFoundError:
+        return
+    if stat.S_ISDIR(mode):
         shutil.rmtree(p)
+    else:
+        p.unlink()
 
 
 def manifest_at(artifact):
@@ -262,8 +268,8 @@ def assemble(stage, final, artifact):
     manifest = manifest_at(artifact)
     if manifest['format'] != 1 or manifest['platform'] != 'darwin-arm64':
         raise ValueError('Unsupported home image')
-    engine = Path(os.environ['PINOKIOD_ROOT'])
-    if json.loads((engine / 'package.json').read_bytes())['version'] != manifest['engine']:
+    # Node can read Electron's app.asar. An external Python process cannot.
+    if os.environ['PINOKIOD_VERSION'] != manifest['engine']:
         raise ValueError('This home was built for a different pinokiod version')
     dest = {'home': str(final), 'profile': str(Path.home()), 'engine': os.environ['PINOKIOD_ROOT'],
             'temp': os.environ.get('TMPDIR', '/tmp').rstrip('/')}
@@ -309,7 +315,7 @@ def assemble(stage, final, artifact):
                 p = stage / name
                 entry = records[name]
                 kind = entry['content']
-                data = rewrite(source, kind, mapping) if kind in ('text', 'pyc', 'msgpack') else source
+                data = rewrite(source, kind, mapping) if kind in ('text', 'json', 'pyc', 'msgpack') else source
                 remove(p)
                 p.write_bytes(data)
                 if kind == 'macho':
@@ -346,6 +352,8 @@ def assemble(stage, final, artifact):
             hashes[p.relative_to(stage).as_posix()] = digest(p.read_bytes())
     for name, entry in reversed(list(records.items())):
         p = stage / name
+        if entry['type'] == 'hardlink':
+            continue  # Its canonical entry shares the same mode, timestamps and attributes.
         for key, encoded in entry.get('attributes', {}).items():
             data = base64.b64decode(encoded)
             if libc.setxattr(os.fsencode(p), os.fsencode(key), data, len(data), 0, NOFOLLOW) != 0:

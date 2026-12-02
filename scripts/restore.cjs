@@ -53,7 +53,7 @@ async function restore({ home, engine, verify, beforeCommit = () => {}, progress
   try {
     await fs.mkdir(path.join(stage, 'bin'), { recursive: true })
     const prefix = path.join(target, 'bin/miniforge')
-    const env = { ...process.env, PINOKIOD_ROOT: engine, CONDA_OFFLINE: 'true',
+    const env = { ...process.env, PINOKIOD_ROOT: engine, PINOKIOD_VERSION: require(path.join(engine, 'package.json')).version, CONDA_OFFLINE: 'true',
       CONDA_REGISTER_ENVS: 'false', MAMBA_RELOCATE_PREFIX: prefix, PYTHONDONTWRITEBYTECODE: '1' }
     progress('Restoring the managed runtime…\n')
     await run('/bin/bash', [path.join(artifact, 'bootstrap.sh'), '-b', '-p', path.join(stage, 'bin/miniforge')], env, progress)
