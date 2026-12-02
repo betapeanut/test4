@@ -1,15 +1,11 @@
 """Exercise the published dev preset in a disposable runner or Colab VM."""
-import collections
-import hashlib
 import json
 import os
 from pathlib import Path
 import platform
 import shutil
-import stat
 import subprocess
 import sys
-import tempfile
 import time
 
 WIN = os.name == "nt"
@@ -79,40 +75,6 @@ def seed():
     secs0 = run("scratch", [node, ENGINE/"script/install-mode.js"], env)
     print((ROOT/"scratch.log").read_text(encoding="utf-8",errors="replace").splitlines()[-2:],flush=True)
     (ROOT/"baseline.json").write_text(json.dumps(dict(npmSeconds=secs,scratchSeconds=secs0,platform=platform.platform(),source=str(SOURCE))))
-    inventory()
-
-def inventory():
-    trees = collections.Counter()
-    cases = collections.defaultdict(list)
-    hard = 0
-    roots=(str(SOURCE), str(ROOT/"source-profile"), str(ENGINE))
-    forms = set()
-    for root in roots:
-        for value in (root, root.replace("\\","/"), json.dumps(root)[1:-1], Path(root).as_uri()):
-            forms.add(value.encode("utf-8"))
-            if WIN: forms.add(value.encode("utf-16-le"))
-    for base, dirs, files in os.walk(SOURCE):
-        for name in list(dirs):
-            item=Path(base,name)
-            if item.is_symlink() or (WIN and item.lstat().st_file_attributes & stat.FILE_ATTRIBUTE_REPARSE_POINT):
-                dirs.remove(name)
-        for name in files:
-            p=Path(base,name)
-            if p.is_symlink() or not p.is_file(): continue
-            st=p.stat()
-            if st.st_nlink>1: hard+=1
-            rel=p.relative_to(SOURCE).as_posix()
-            data=p.read_bytes()
-            if not any(form in data for form in forms): continue
-            basekey="/".join(rel.split("/")[:2])
-            ext="pyc" if name.endswith(".pyc") else ("binary" if b"\x00" in data else "text")
-            key=basekey+" "+ext
-            trees[key]+=1
-            if len(cases[key])<6: cases[key].append(rel)
-    print("SOURCE PATH INVENTORY",json.dumps(trees),flush=True)
-    for key, names in sorted(cases.items()): print(key,json.dumps(names),flush=True)
-    print("files with multiple hardlinks",hard,flush=True)
-    (ROOT/"inventory.json").write_text(json.dumps(dict(counts=trees,examples=cases,hardlinkFiles=hard),indent=2))
 
 if __name__=="__main__":
-    {"seed":seed,"inventory":inventory,"receiver":lambda:install_wrapper(ROOT/"receiver-profile")}[sys.argv[1]]()
+    {"seed":seed,"receiver":lambda:install_wrapper(ROOT/"receiver-profile")}[sys.argv[1]]()
