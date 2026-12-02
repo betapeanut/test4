@@ -1,0 +1,31 @@
+name: Restore the exact Windows release candidate on standard accounts
+on:
+  push:
+    branches: [verification/confirm-native]
+permissions:
+  contents: read
+  actions: read
+jobs:
+  windows:
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [windows-2022, windows-2025]
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 40
+    steps:
+      - uses: actions/checkout@v4
+        with: {persist-credentials: false}
+      - uses: actions/setup-node@v4
+        with: {node-version: 22}
+      - uses: actions/setup-python@v5
+        with: {python-version: '3.12'}
+      - uses: actions/download-artifact@v4
+        with:
+          name: native-home-windows-2022
+          path: ${{ runner.temp }}/native-receiver/asset
+          run-id: 46799133984
+          github-token: ${{ github.token }}
+      - name: Check the full dev environment, launchers, and venv on both drives
+        shell: powershell
+        run: .\scripts\standard-receiver.ps1
