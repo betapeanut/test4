@@ -188,39 +188,47 @@ def relocate_macho(file, mapping):
     subprocess.run(['/usr/bin/codesign', '--verify', file], check=True, stderr=subprocess.PIPE)
 
 
+def macho_payload(file, data):
+    # Hash the Mach-O bytes directly. Apple's signing tools on different
+    # macOS releases generate different headers when stripping signatures.
+    # Only the signature blob and its __LINKEDIT reservation are variable.
+    if data[:4] != b'\xcf\xfa\xed\xfe':
+        raise ValueError(f'Unsupported native Mach-O format in {file}')
+    commands, = struct.unpack_from('<I', data, 16)
+    offset = 32
+    signature = segment = None
+    for _ in range(commands):
+        command, size = struct.unpack_from('<II', data, offset)
+        if size < 8 or offset + size > len(data):
+            raise ValueError(f'Invalid Mach-O load command in {file}')
+        if command == 0x1d:  # LC_CODE_SIGNATURE
+            signature = offset
+        elif command == 0x19 and data[offset+8:offset+24].rstrip(b'\0') == b'__LINKEDIT':
+            segment = offset
+        offset += size
+    cpu_type, = struct.unpack_from('<I', data, 4)
+    if signature is None and segment is not None and cpu_type == 0x01000007:  # CPU_TYPE_X86_64
+        # Intel packages may ship unsigned. Compare their complete payload.
+        return data
+    if signature is None or segment is None:
+        raise ValueError(f'Missing signature or __LINKEDIT in {file}')
+    subprocess.run(['/usr/bin/codesign', '--verify', file], check=True, stderr=subprocess.PIPE)
+    end, signed_bytes = struct.unpack_from('<II', data, signature + 8)
+    fileoff, = struct.unpack_from('<Q', data, segment + 40)
+    if not fileoff <= end <= len(data) or end + signed_bytes > len(data) or any(data[end+signed_bytes:]):
+        raise ValueError(f'Invalid signature range in {file}')
+    unsigned = bytearray(data[:end])
+    struct.pack_into('<II', unsigned, signature + 8, 0, 0)
+    struct.pack_into('<Q', unsigned, segment + 32, end - fileoff)
+    struct.pack_into('<Q', unsigned, segment + 48, end - fileoff)
+    return bytes(unsigned)
+
+
 def native_fingerprint(file, data, home):
     # Native prefix slots retain their byte width. Normalize each C string and
     # its padding, leaving the rest of the file byte-for-byte comparable to seed.
     if data[:4] in MACH:
-        subprocess.run(['/usr/bin/codesign', '--verify', file], check=True, stderr=subprocess.PIPE)
-        # Hash the Mach-O bytes directly. Apple's signing tools on different
-        # macOS releases generate different headers when stripping signatures.
-        # Only the signature blob and its __LINKEDIT reservation are variable.
-        if data[:4] != b'\xcf\xfa\xed\xfe':
-            raise ValueError(f'Unsupported native Mach-O format in {file}')
-        commands, = struct.unpack_from('<I', data, 16)
-        offset = 32
-        signature = segment = None
-        for _ in range(commands):
-            command, size = struct.unpack_from('<II', data, offset)
-            if size < 8 or offset + size > len(data):
-                raise ValueError(f'Invalid Mach-O load command in {file}')
-            if command == 0x1d:  # LC_CODE_SIGNATURE
-                signature = offset
-            elif command == 0x19 and data[offset+8:offset+24].rstrip(b'\0') == b'__LINKEDIT':
-                segment = offset
-            offset += size
-        if signature is None or segment is None:
-            raise ValueError(f'Missing signature or __LINKEDIT in {file}')
-        end, signed_bytes = struct.unpack_from('<II', data, signature + 8)
-        fileoff, = struct.unpack_from('<Q', data, segment + 40)
-        if not fileoff <= end <= len(data) or end + signed_bytes > len(data) or any(data[end+signed_bytes:]):
-            raise ValueError(f'Invalid signature range in {file}')
-        unsigned = bytearray(data[:end])
-        struct.pack_into('<II', unsigned, signature + 8, 0, 0)
-        struct.pack_into('<Q', unsigned, segment + 32, end - fileoff)
-        struct.pack_into('<Q', unsigned, segment + 48, end - fileoff)
-        data = bytes(unsigned)
+        data = macho_payload(file, data)
     prefix = os.fsencode(home)
     def normalize(match):
         raw = match[0].rstrip(b'\0').replace(prefix, b'@')

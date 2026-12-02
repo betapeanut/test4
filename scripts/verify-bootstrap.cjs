@@ -153,7 +153,8 @@ function verify() {
 }
 
 async function main() {
-  assert(process.platform === 'darwin' && process.arch === 'arm64', 'Apple Silicon macOS required')
+  assert(process.platform === 'darwin' && ['arm64', 'x64'].includes(process.arch), 'Intel or Apple Silicon macOS required')
+  if (process.env.MACOS_ARCH) assert.equal(process.arch, process.env.MACOS_ARCH, 'Unexpected macOS runner architecture')
   assert(process.env.PILOT_DIR, 'Set PILOT_DIR to the pilot directory containing artifact/')
   if (process.argv.length > 2) {
     const trial = fs.realpathSync(process.cwd())

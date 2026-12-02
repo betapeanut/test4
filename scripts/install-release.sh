@@ -1,7 +1,14 @@
 #!/usr/bin/env bash
 set -euo pipefail
 
-[[ $(uname -m) == arm64 && $(uname -s) == Darwin ]]
+node - <<'JS'
+const os = require('node:os')
+const native = { x86_64: 'x64', arm64: 'arm64' }[os.machine()]
+if (process.platform !== 'darwin' || native !== process.arch ||
+    (process.env.MACOS_ARCH && process.env.MACOS_ARCH !== native)) {
+  throw new Error(`Expected native macOS ${process.env.MACOS_ARCH || 'x64 or arm64'}, got ${process.platform}/${os.machine()} with Node ${process.arch}`)
+}
+JS
 pilot="$RUNNER_TEMP/bootstrap-pilot"
 mkdir -p "$pilot/npm"
 version=${PINOKIONET_VERSION:-$(node -p "require('./package.json').version")}

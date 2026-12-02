@@ -6,16 +6,20 @@ on:
       version:
         type: string
         required: true
+      arch:
+        type: string
+        required: true
 
 env:
   PINOKIONET_VERSION: ${{ inputs.version }}
+  MACOS_ARCH: ${{ inputs.arch }}
 
 permissions:
   contents: read
 
 jobs:
   build:
-    runs-on: macos-15
+    runs-on: ${{ inputs.arch == 'x64' && 'macos-15-intel' || 'macos-15' }}
     timeout-minutes: 90
     outputs:
       engine: ${{ steps.compat.outputs.engine }}
@@ -49,7 +53,7 @@ jobs:
       - uses: actions/upload-artifact@v4
         id: bundle
         with:
-          name: macos-arm64-home-v2-${{ inputs.version }}
+          name: macos-${{ inputs.arch }}-home-v2-${{ inputs.version }}
           path: ${{ runner.temp }}/bootstrap-pilot/artifact
           compression-level: 0
           if-no-files-found: error
@@ -61,7 +65,7 @@ jobs:
       fail-fast: false
       matrix:
         os: [macos-15, macos-26]
-    runs-on: ${{ matrix.os }}
+    runs-on: ${{ inputs.arch == 'x64' && format('{0}-intel', matrix.os) || matrix.os }}
     timeout-minutes: 60
     steps:
       - uses: actions/checkout@v4
@@ -74,7 +78,7 @@ jobs:
         run: bash scripts/install-release.sh
       - uses: actions/download-artifact@v4
         with:
-          name: macos-arm64-home-v2-${{ inputs.version }}
+          name: macos-${{ inputs.arch }}-home-v2-${{ inputs.version }}
           path: ${{ runner.temp }}/bootstrap-pilot/artifact
       - name: Restore into two fresh homes
         run: node scripts/verify-bootstrap.cjs
@@ -85,7 +89,7 @@ jobs:
           const dir = process.env.PILOT_DIR
           const [first, second] = require(dir + '/verify-report.json').results
           const scratch = fs.readFileSync(dir + '/artifact/scratch-seconds.txt', 'utf8').trim()
-          console.log('| Setup on Apple Silicon | Seconds |\n| --- | ---: |')
+          console.log(`| Setup on macOS ${process.arch} | Seconds |\n| --- | ---: |`)
           for (const [label, seconds] of [
             ['Fresh dev setup', scratch],
             ['First complete home restore', first.restoreSeconds],
@@ -95,6 +99,7 @@ jobs:
           JS
 
   publish:
+    if: github.ref_name == github.event.repository.default_branch
     needs: [build, verify]
     runs-on: ubuntu-latest
     permissions:
@@ -110,15 +115,18 @@ jobs:
           ARTIFACT_DIGEST: ${{ needs.build.outputs.digest }}
         run: |
           tag="v$PINOKIONET_VERSION"
-          asset=macos-arm64-home-v2.zip
+          asset="macos-$MACOS_ARCH-home-v2.zip"
           gh api "repos/$GH_REPO/actions/artifacts/$ARTIFACT_ID/zip" > "$asset"
           echo "${ARTIFACT_DIGEST#sha256:}  $asset" | sha256sum --check
 
+          if ! gh release view "$tag" >/dev/null 2>&1; then
+            # The Windows/Linux publisher can create the same version concurrently.
+            gh release create "$tag" --target "$GITHUB_SHA" --title "$tag" --notes "" || gh release view "$tag" >/dev/null
+          fi
           release=$(gh api --paginate --slurp "repos/$GH_REPO/releases?per_page=100" |
-            jq -c --arg tag "$tag" '[.[][] | select(.tag_name == $tag)][0]')
-          if [[ "$release" == null ]]; then
-            gh release create "$tag" "$asset#pinokiod@$ENGINE" --target "$GITHUB_SHA" --title "$tag" --notes ""
-          elif jq -e '.draft' <<< "$release" > /dev/null; then
+            jq -ce --arg tag "$tag" '[.[][] | select(.tag_name == $tag)][0]')
+          jq -e '.prerelease == false' <<< "$release" > /dev/null
+          if jq -e '.draft' <<< "$release" > /dev/null; then
             # Resume a bot-created draft left by an interrupted upload.
             jq -e '.author.login == "github-actions[bot]"' <<< "$release" > /dev/null
             gh release upload "$tag" "$asset#pinokiod@$ENGINE" --clobber
