@@ -33,14 +33,23 @@ function currentLock(prefix) {
   return records(output(path.join(prefix, 'bin/conda'), ['list', '--prefix', prefix, '--no-pip', '--explicit', '--sha256']))
 }
 
+async function startServer() {
+  const Server = load('server')
+  const server = new Server({ store: { store: {} }, agent: 'web', portal: '', newsfeed: '' })
+  server.port = 43217
+  await server.start({ debug: true })
+  await server.kernel.sysReady
+  return server.kernel
+}
+
 async function restoreAndCheck() {
   const selectedHome = process.env.PINOKIO_HOME
   const prefix = path.join(selectedHome, 'bin/miniforge')
   const artifact = path.join(process.env.PILOT_DIR, 'artifact')
   const lock = records(fs.readFileSync(path.join(artifact, 'explicit.txt'), 'utf8'))
   const { PIP_WHEEL } = load('kernel/bin/conda-pins')
-  assert(!fs.existsSync(selectedHome))
-  fs.mkdirSync(selectedHome, { recursive: true })
+  assert(!fs.existsSync(prefix), 'Expected a fresh home')
+  const identity = fs.readFileSync(path.join(selectedHome, '.pinokio-place'))
   const start = performance.now()
   const { restore } = require(path.join(artifact, 'restore.cjs'))
   // Verify the complete staged filesystem before any normal kernel startup can
@@ -58,10 +67,8 @@ async function restoreAndCheck() {
   const unexpected = () => { repair = true; throw new Error('Installer invoked while validating a restored home') }
   Bin.prototype.install = Bin.prototype.tryInstall = Bin.prototype.download = unexpected
   Conda.prototype.install = Conda.prototype.preparePipSeed = unexpected
-  const Kernel = load('kernel')
-  const kernel = new Kernel({ store: {} })
-  await kernel.init({})
-  await kernel.sysReady
+  const kernel = await startServer()
+  assert.deepEqual(fs.readFileSync(path.join(selectedHome, '.pinokio-place')), identity)
   assert.equal(kernel.homedir, selectedHome)
   await kernel.bin.refreshInstalled()
   const check = await kernel.bin.check({ bin: kernel.bin.preset('dev') })
@@ -128,8 +135,12 @@ function verify() {
     }
     // Native subprocesses launched by shebang (e.g. pnpm) use this home's Node.
     const offline = { ...env, PATH: path.join(prefix, 'bin') + path.delimiter + env.PATH, PIP_NO_INDEX: '1', HF_HUB_OFFLINE: '1' }
-    run('/usr/bin/sandbox-exec', ['-p', '(version 1)(allow default)(deny network-outbound)',
-      process.execPath, __filename, 'restore'], { cwd: trial, env: offline })
+    // Launching with a newly selected folder creates a version record and local
+    // scaffold. Exercise the same disk state as the Home screen, then restart.
+    for (const step of ['prime', 'restore']) {
+      run('/usr/bin/sandbox-exec', ['-p', '(version 1)(allow default)(deny network-outbound)',
+        process.execPath, __filename, step], { cwd: trial, env: offline })
+    }
     const result = JSON.parse(fs.readFileSync(report, 'utf8'))
     results.push(result)
     // Make the first prefix inaccessible when verifying the second and avoid
@@ -152,6 +163,13 @@ async function main() {
     const target = { 1: 'short', 2: 'longer/nested/custom-location' }[path.basename(trial)]
     assert(target && process.env.PINOKIO_HOME === path.join(trial, target), 'Unexpected test home')
     assert.equal(os.homedir(), path.join(trial, 'profile'), 'Isolated test profile required')
+  }
+  if (process.argv[2] === 'prime') {
+    const kernel = await startServer()
+    assert.equal(kernel.homedir, process.env.PINOKIO_HOME)
+    const marker = path.join(kernel.homedir, '.pinokio-place')
+    if (!fs.existsSync(marker)) fs.writeFileSync(marker, 'test-place-' + path.basename(process.cwd()))
+    process.exit(0)
   }
   if (process.argv[2] === 'restore') return restoreAndCheck()
   assert.equal(process.argv.length, 2, 'Unexpected verifier arguments')

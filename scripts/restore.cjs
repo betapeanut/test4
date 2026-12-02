@@ -43,7 +43,7 @@ async function additions(source, dest, relative, moves) {
   }
 }
 
-async function restore({ home, engine, verify, progress = () => {} }) {
+async function restore({ home, engine, verify, beforeCommit = () => {}, progress = () => {} }) {
   const target = await fs.realpath(home)
   const artifact = __dirname
   const work = await fs.mkdtemp(path.join(target, '.pinokio-restore-'))
@@ -59,11 +59,29 @@ async function restore({ home, engine, verify, progress = () => {} }) {
     await run('/bin/bash', [path.join(artifact, 'bootstrap.sh'), '-b', '-p', path.join(stage, 'bin/miniforge')], env, progress)
     await run(path.join(stage, 'bin/miniforge/bin/python'), ['-I', '-B', path.join(artifact, 'home-image.py'),
       'assemble', stage, target, artifact, work], env, progress)
+    await beforeCommit()
+    const bin = path.join(target, 'bin')
+    const oldBin = await stat(bin)
+    if (oldBin && (!oldBin.isDirectory() || (await fs.readdir(bin)).some(n => n !== '.DS_Store'))) {
+      throw new Error('Restore requires an empty tools directory.')
+    }
     const moves = []
-    await additions(stage, target, '', moves)
+    // Publish the complete toolchain as the last rename. An interruption before
+    // that point still leaves a fresh home eligible to retry.
+    for (const name of await fs.readdir(stage)) {
+      if (name !== 'bin') await additions(path.join(stage, name), path.join(target, name), name, moves)
+    }
+    moves.push('bin')
     for (const name of moves) {
       const src = path.join(stage, name)
       const dest = path.join(target, name)
+      if (name === 'bin' && oldBin) {
+        const current = await fs.lstat(dest)
+        const contents = await fs.readdir(dest)
+        if (current.ino !== oldBin.ino || contents.some(n => n !== '.DS_Store')) throw new Error('The tools directory changed during setup.')
+        if (contents.includes('.DS_Store')) await fs.copyFile(path.join(dest, '.DS_Store'), path.join(src, '.DS_Store'))
+        await fs.rename(dest, path.join(work, 'original-bin'))
+      }
       if (await stat(dest)) throw new Error('Home changed during setup: ' + name)
       const identity = await fs.lstat(src)
       await fs.rename(src, dest)
@@ -77,6 +95,11 @@ async function restore({ home, engine, verify, progress = () => {} }) {
       if (!current || current.ino !== identity.ino || current.dev !== identity.dev) continue
       try { await fs.rename(dest, path.join(stage, name)) }
       catch { clean = false }
+    }
+    const original = path.join(work, 'original-bin')
+    if (await stat(original)) {
+      if (await stat(path.join(target, 'bin'))) clean = false
+      else await fs.rename(original, path.join(target, 'bin'))
     }
     throw err
   } finally {

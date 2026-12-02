@@ -11,6 +11,7 @@ import stat
 import subprocess
 import sys
 import tarfile
+import tempfile
 import types
 from pathlib import Path
 
@@ -63,7 +64,8 @@ def rewrite(data, kind, mapping):
         import msgpack
         value = msgpack.unpackb(data, raw=False, strict_map_key=False)
         return msgpack.packb(transform(value, mapping), use_bin_type=True)
-    return replace(data, mapping)
+    uris = {Path(old).as_uri(): Path(new).as_uri() for old, new in mapping.items()}
+    return replace(data, {**mapping, **uris})
 
 
 def relocate_macho(file, mapping):
@@ -90,6 +92,27 @@ def relocate_macho(file, mapping):
     subprocess.run(['/usr/bin/install_name_tool', *args, file], check=True, stderr=subprocess.PIPE)
     subprocess.run(['/usr/bin/codesign', '--force', '--sign', '-', file], check=True, stderr=subprocess.PIPE)
     subprocess.run(['/usr/bin/codesign', '--verify', file], check=True, stderr=subprocess.PIPE)
+
+
+def native_fingerprint(file, data, home):
+    # Native prefix slots retain their byte width. Normalize each C string and
+    # its padding, leaving the rest of the file byte-for-byte comparable to seed.
+    if data[:4] in MACH:
+        subprocess.run(['/usr/bin/codesign', '--verify', file], check=True, stderr=subprocess.PIPE)
+        with tempfile.TemporaryDirectory() as scratch:
+            unsigned = Path(scratch, 'binary')
+            unsigned.write_bytes(data)
+            # Both linkers produce valid signatures. Re-sign a temporary copy with
+            # the same identifier to normalize __LINKEDIT's page-aligned reservation.
+            for args in (['--remove-signature'], ['-s', '-', '-i', 'pinokio.bootstrap', '--timestamp=none'],
+                         ['--remove-signature']):
+                subprocess.run(['/usr/bin/codesign', *args, unsigned], check=True, stderr=subprocess.PIPE)
+            data = unsigned.read_bytes()
+    prefix = os.fsencode(home)
+    def normalize(match):
+        raw = match[0].rstrip(b'\0').replace(prefix, b'@')
+        return raw.ljust(len(match[0]), b'\0')
+    return digest(re.sub(re.escape(prefix) + b'[^\0]*\0+', normalize, data))
 
 
 def prefix_hashes(root):
@@ -127,13 +150,17 @@ def capture(home, calibration, artifact, roots):
             sha = entry['sha'] = digest(data)
             has_paths = any(root in data for root in byte_roots)
             baseline = calibration / name
-            if name.startswith(PREFIX) and not baseline.is_symlink() and baseline.is_file():
+            if name.startswith(PREFIX) and not name.endswith('.pyc') and not baseline.is_symlink() and baseline.is_file():
                 calibrated = baseline.read_bytes()
                 # Conda and micromamba use different ad-hoc signatures for the same
                 # linked Mach-O. Accept this only for an unmodified, recorded package file.
-                if calibrated == data or (has_paths and data[:4] in MACH and native.get(name) == sha
-                                           and os.fsencode(home) in calibrated):
-                    entry['content'] = 'native-prefix' if has_paths else 'native'
+                if not has_paths and calibrated == data:
+                    entry['content'] = 'native'
+                    continue
+                if b'\0' in data and has_paths and (calibrated == data or
+                        (data[:4] in MACH and native.get(name) == sha and os.fsencode(home) in calibrated)):
+                    entry['content'] = 'native-prefix'
+                    entry['fingerprint'] = native_fingerprint(p, data, home)
                     continue
             content = 'blob'
             if has_paths:
@@ -216,8 +243,9 @@ def assemble(stage, final, artifact, work):
                 data = p.read_bytes()
                 if content == 'native' and digest(data) != entry['sha']:
                     raise ValueError(f'Constructor content mismatch: {name}')
-                if content == 'native-prefix' and os.fsencode(final) not in data:
-                    raise ValueError(f'Constructor did not link {name} to {final}')
+                if content == 'native-prefix' and (os.fsencode(final) not in data or
+                        native_fingerprint(p, data, final) != entry['fingerprint']):
+                    raise ValueError(f'Linked bytes differ from the captured package: {name}')
             else:
                 data = (blobs / entry['sha']).read_bytes()
                 if digest(data) != entry['sha']:
@@ -250,8 +278,7 @@ def assemble(stage, final, artifact, work):
             hashes[p.relative_to(stage).as_posix()] = digest(p.read_bytes())
     for name, entry in reversed(list(records.items())):
         p = stage / name
-        if entry['type'] != 'link':
-            os.chmod(p, entry['mode'])
+        os.chmod(p, entry['mode'], follow_symlinks=False)
         os.utime(p, ns=(entry['mtime'], entry['mtime']), follow_symlinks=False)
     # Reopen the finished filesystem independently of the write operations.
     seen = set()
