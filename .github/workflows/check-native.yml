@@ -1,0 +1,28 @@
+name: Verify native paths
+on:
+  push:
+    branches: [verification/native-paths]
+permissions:
+  contents: read
+jobs:
+  verify:
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [windows-2022, ubuntu-22.04, ubuntu-24.04-arm]
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 50
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - name: Run published setup and inventory embedded paths
+        env:
+          NATIVE_PROBE_ROOT: ${{ runner.temp }}/native-probe
+        run: python scripts/probe-native.py seed
