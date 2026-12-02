@@ -5,7 +5,7 @@ on:
 permissions:
   contents: read
 jobs:
-  verify:
+  build:
     strategy:
       fail-fast: false
       matrix:
@@ -35,10 +35,59 @@ jobs:
             -c conda-forge python=3.12 constructor=3.17.3 conda-standalone=26.10.0 micromamba=2.10.0=0
           init-shell: none
           generate-run-shell: false
-      - name: Build and verify the native runtime and the complete home
+      - name: Build the native installer and complete home
         env:
           NATIVE_PROBE_ROOT: ${{ runner.temp }}/native-probe
           NATIVE_BUILDER: ${{ steps.builder.outputs.environment-path }}
+        run: python scripts/probe-bundle.py build
+      - uses: actions/upload-artifact@v4
+        with:
+          name: native-home-${{ matrix.os }}
+          path: ${{ runner.temp }}/native-probe/asset/
+          compression-level: 0
+          if-no-files-found: error
+          retention-days: 1
+      - name: Verify the packaged home on the builder
+        env:
+          NATIVE_PROBE_ROOT: ${{ runner.temp }}/native-probe
+        run: python scripts/probe-bundle.py verify
+  receive:
+    needs: build
+    if: ${{ !cancelled() }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - { os: ubuntu-22.04, source: ubuntu-22.04 }
+          - { os: ubuntu-24.04, source: ubuntu-22.04 }
+          - { os: ubuntu-24.04-arm, source: ubuntu-24.04-arm }
+          - { os: windows-2022, source: windows-2022 }
+          - { os: windows-2025, source: windows-2022 }
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 35
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - name: Install the published wrapper on the recipient
+        env:
+          NATIVE_PROBE_ROOT: ${{ runner.temp }}/native-receiver
+        run: python scripts/probe-native.py receiver
+      - name: Start transfer timer
+        run: python -c "import time; open('download-start.txt','w').write(str(time.time()))"
+      - uses: actions/download-artifact@v4
+        with:
+          name: native-home-${{ matrix.source }}
+          path: ${{ runner.temp }}/native-receiver/asset/
+      - name: Measure transfer and restore to two destinations
+        env:
+          NATIVE_PROBE_ROOT: ${{ runner.temp }}/native-receiver
         run: |
-          python scripts/probe-bundle.py build
+          python -c "import time; print('GitHub transfer including extraction (seconds)', round(time.time()-float(open('download-start.txt').read()),2))"
           python scripts/probe-bundle.py verify

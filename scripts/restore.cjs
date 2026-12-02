@@ -31,7 +31,7 @@ async function additions(source, dest, relative, moves) {
     return
   }
   const incoming = await fs.lstat(source)
-  if (relative === 'prototype/system' && (await stat(path.join(dest, '.git')))?.isDirectory()) return
+  if (relative === path.join('prototype', 'system') && (await stat(path.join(dest, '.git')))?.isDirectory()) return
   if (incoming.isDirectory() && existing.isDirectory()) {
     for (const name of await fs.readdir(source)) {
       await additions(path.join(source, name), path.join(dest, name), path.join(relative, name), moves)
@@ -56,8 +56,16 @@ async function restore({ home, engine, verify, beforeCommit = () => {}, progress
     const env = { ...process.env, PINOKIOD_ROOT: engine, PINOKIOD_VERSION: require(path.join(engine, 'package.json')).version, CONDA_OFFLINE: 'true',
       CONDA_REGISTER_ENVS: 'false', MAMBA_RELOCATE_PREFIX: prefix, PYTHONDONTWRITEBYTECODE: '1' }
     progress('Restoring the managed runtime…\n')
-    await run('/bin/bash', [path.join(artifact, 'bootstrap.sh'), '-b', '-p', path.join(stage, 'bin/miniforge')], env, progress)
-    await run(path.join(stage, 'bin/miniforge/bin/python'), ['-I', '-B', path.join(artifact, 'home-image.py'),
+    const stagedPrefix = path.join(stage, 'bin/miniforge')
+    if (process.platform === 'win32') {
+      await run(path.join(artifact, 'runtime.exe'), ['/S', '/InstallationType=JustMe', '/RegisterPython=0', '/AddToPath=0',
+        '/NoRegistry=1', '/NoShortcuts=1', '/D=' + stagedPrefix], env, progress)
+    } else {
+      const installer = process.platform === 'darwin' ? 'bootstrap.sh' : 'runtime.sh'
+      await run('/bin/bash', [path.join(artifact, installer), '-b', '-p', stagedPrefix], env, progress)
+    }
+    const python = path.join(stagedPrefix, process.platform === 'win32' ? 'python.exe' : 'bin/python')
+    await run(python, ['-I', '-B', path.join(artifact, 'home-image.py'),
       'assemble', stage, target, artifact], env, progress)
     await beforeCommit()
     const bin = path.join(target, 'bin')

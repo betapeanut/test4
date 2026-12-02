@@ -30,7 +30,7 @@ def env_at(home,profile,offline=False):
     return env
 
 def sums():
-    names=["home.json.gz","home.tar.gz",INSTALLER.name,"home-image.py","explicit.txt"]
+    names=["home.json.gz","home.tar.gz",INSTALLER.name,"home-image.py","restore.cjs","explicit.txt"]
     return {n: hashlib.file_digest((ART/n).open("rb"),"sha256").hexdigest() for n in names}
 
 def build():
@@ -77,6 +77,7 @@ def build():
     empty.mkdir(exist_ok=True)
     shutil.copy2(SCRIPTS/"home-image.py",ART/"home-image.py")
     run("capture",[python_at(PREFIX),"-I","-B",ART/"home-image.py","capture",SOURCE,empty,ART,ROOT/"source-profile",ROOT/"source-profile/tmp"],env)
+    shutil.copy2(SCRIPTS/"restore.cjs",ART/"restore.cjs")
     hashes=sums()
     (ART/"digests.json").write_text(json.dumps(hashes,indent=2))
     print("ASSET",sum((ART/k).stat().st_size for k in hashes),"bytes",flush=True)
@@ -84,6 +85,7 @@ def build():
 def check(home,profile):
     env=env_at(home,profile,True)
     node=os.environ.get("PROBE_NODE") or shutil.which("node")
+    env["NATIVE_CHECK_PLACE"]="1"
     seconds=run("check-"+home.name,[node,SCRIPTS/"probe-check.cjs"],env,timeout=330)
     for ln in (ROOT/("check-"+home.name+".log")).read_text(encoding="utf-8",errors="replace").splitlines():
         if ln.startswith(("TOOL ","NATIVE_RESTORE_OK")): print(ln,flush=True)
@@ -92,18 +94,12 @@ def check(home,profile):
 def restore(home,profile):
     if home.exists(): raise RuntimeError("Expected unused test prefix: "+str(home))
     home.mkdir(parents=True)
-    (home/"bin").mkdir()
-    prefix=home/"bin/miniforge"
     env=env_at(home,profile,True)
+    node=os.environ.get("PROBE_NODE") or shutil.which("node")
+    run("prime-"+home.name,[node,SCRIPTS/"probe-check.cjs","prime"],env)
     started=time.monotonic()
     assert sums()==json.loads((ART/"digests.json").read_text())
-    if WIN:
-        cmd=[INSTALLER,"/S","/InstallationType=JustMe","/RegisterPython=0","/AddToPath=0","/NoRegistry=1","/NoShortcuts=1","/D="+str(prefix)]
-    else:
-        cmd=["/bin/bash",INSTALLER,"-b","-p",prefix]
-    run("runtime-"+home.name,cmd,env)
-    if not python_at(prefix).is_file(): raise FileNotFoundError(python_at(prefix))
-    run("hydrate-"+home.name,[python_at(prefix),"-I","-B",ART/"home-image.py","assemble",home,home,ART],env)
+    run("assemble-"+home.name,[node,SCRIPTS/"probe-check.cjs","restore"],env)
     seconds=round(time.monotonic()-started,2)
     verified=check(home,profile)
     print("MEASURE",json.dumps(dict(target=str(home),restoreSeconds=seconds,verificationSeconds=verified)),flush=True)

@@ -57,20 +57,24 @@ def run(label, cmd, env, timeout=1800, cwd=None):
         raise RuntimeError(label + " failed")
     return seconds
 
-def seed():
+def install_wrapper(profile):
     ROOT.mkdir(parents=True,exist_ok=True)
+    env=env_for(SOURCE,profile)
+    npm=shutil.which("npm.cmd" if WIN else "npm")
+    secs=run("npm",[npm,"install","--prefix",ROOT/"packages","--no-audit","--no-fund","pinokionet@0.1.0"],env)
+    wrapper=json.loads((ENGINE.parent/"pinokionet/package.json").read_text())
+    version=json.loads((ENGINE/"package.json").read_text())["version"]
+    assert wrapper["version"]=="0.1.0" and version==wrapper["dependencies"]["pinokiod"]=="8.4.3"
+    print("ENGINE",version,"HOST",platform.system(),platform.release(),platform.machine(),flush=True)
+    return secs
+
+def seed():
     profile=ROOT/"source-profile"
     SOURCE.mkdir(parents=True, exist_ok=True)
-    if (SOURCE/"bin"/"miniforge").exists():
-        raise ValueError("Source must be an empty disposable home")
-    env = env_for(SOURCE, profile)
-    npm = shutil.which("npm.cmd" if WIN else "npm")
-    node = shutil.which("node")
-    secs = run("npm", [npm, "install", "--prefix", ROOT/"packages", "--no-audit", "--no-fund", "pinokionet@0.1.0"], env)
-    wrapper = json.loads((ENGINE.parent/"pinokionet/package.json").read_text())
-    engine = json.loads((ENGINE/"package.json").read_text())
-    assert wrapper["version"]=="0.1.0" and engine["version"]==wrapper["dependencies"]["pinokiod"]=="8.4.3"
-    print("ENGINE",engine["version"],"HOST",platform.system(),platform.release(),platform.machine(),flush=True)
+    if (SOURCE/"bin"/"miniforge").exists(): raise ValueError("Expected a fresh seed")
+    secs=install_wrapper(profile)
+    env=env_for(SOURCE,profile)
+    node=shutil.which("node")
     secs0 = run("scratch", [node, ENGINE/"script/install-mode.js"], env)
     print((ROOT/"scratch.log").read_text(encoding="utf-8",errors="replace").splitlines()[-2:],flush=True)
     (ROOT/"baseline.json").write_text(json.dumps(dict(npmSeconds=secs,scratchSeconds=secs0,platform=platform.platform(),source=str(SOURCE))))
@@ -110,4 +114,4 @@ def inventory():
     (ROOT/"inventory.json").write_text(json.dumps(dict(counts=trees,examples=cases,hardlinkFiles=hard),indent=2))
 
 if __name__=="__main__":
-    {"seed":seed,"inventory":inventory}[sys.argv[1]]()
+    {"seed":seed,"inventory":inventory,"receiver":lambda:install_wrapper(ROOT/"receiver-profile")}[sys.argv[1]]()
