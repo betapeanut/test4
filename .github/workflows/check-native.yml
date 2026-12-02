@@ -26,3 +26,19 @@ jobs:
         env:
           NATIVE_PROBE_ROOT: ${{ runner.temp }}/native-probe
         run: python scripts/probe-native.py seed
+      - name: Install packaging tools
+        id: builder
+        uses: mamba-org/setup-micromamba@v2
+        with:
+          environment-name: builder
+          create-args: >-
+            -c conda-forge python=3.12 constructor=3.17.3 conda-standalone=26.10.0 micromamba=2.10.0=0
+          init-shell: none
+          generate-run-shell: false
+      - name: Build and verify the native runtime and the complete home
+        env:
+          NATIVE_PROBE_ROOT: ${{ runner.temp }}/native-probe
+          NATIVE_BUILDER: ${{ steps.builder.outputs.environment-path }}
+        run: |
+          python scripts/probe-bundle.py build
+          python scripts/probe-bundle.py verify

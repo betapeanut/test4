@@ -6,6 +6,7 @@ import hashlib
 import io
 import json
 import marshal
+import platform
 import os
 import re
 import shutil
@@ -25,11 +26,44 @@ KINDS = {stat.S_IFREG: 'file', stat.S_IFDIR: 'dir', stat.S_IFLNK: 'link'}
 
 
 # Darwin exposes extended attributes through these libc calls, including on links.
-libc = ctypes.CDLL(None, use_errno=True)
+MAC = sys.platform == 'darwin'
+WIN = os.name == 'nt'
+libc = ctypes.CDLL(None, use_errno=True) if MAC else None
+
+def target_name():
+    arch = {'x86_64': 'x64', 'amd64': 'x64', 'arm64': 'arm64', 'aarch64': 'arm64'}[platform.machine().lower()]
+    return sys.platform + '-' + arch
+
+def junction(st):
+    return WIN and getattr(st, 'st_reparse_tag', 0) == 0xA0000003
+
+def path_forms(mapping):
+    result = dict(mapping)
+    for old, new in mapping.items():
+        if WIN:
+            result[old.replace(chr(92), '/')] = new.replace(chr(92), '/')
+            result[json.dumps(old)[1:-1]] = json.dumps(new, ensure_ascii=False)[1:-1]
+        if os.path.isabs(old):
+            result[Path(old).as_uri()] = Path(new).as_uri()
+    return result
+
+def package_files(root):
+    files = {}
+    for meta in (root / PREFIX / 'conda-meta').glob('*.json'):
+        pkg = json.loads(meta.read_bytes())
+        for row in pkg.get('paths_data', {}).get('paths', []):
+            files[PREFIX + row['_path'].replace(chr(92), '/')] = (pkg.get('sha256'), row)
+    return files
+
 NOFOLLOW = 1
 
 
 def attributes(file):
+    if WIN:
+        return {}, False
+    if not MAC:
+        return {key: base64.b64encode(os.getxattr(file, key, follow_symlinks=False)).decode('ascii')
+                for key in os.listxattr(file, follow_symlinks=False)}, False
     path = os.fsencode(file)
     size = libc.listxattr(path, None, 0, NOFOLLOW)
     if size < 0:
@@ -61,8 +95,9 @@ def digest(data):
 
 def tree(root):
     for folder, dirs, files in os.walk(root):
-        dirs.sort()
-        for name in sorted(dirs + files):
+        names = sorted(dirs + files)
+        dirs[:] = sorted(n for n in dirs if not junction(Path(folder, n).lstat()))
+        for name in names:
             p = Path(folder, name)
             yield p.relative_to(root).as_posix(), p
 
@@ -90,6 +125,15 @@ def transform(value, mapping):
 
 
 def rewrite(data, kind, mapping):
+    if WIN:
+        mapping = path_forms(mapping)
+    if kind == 'utf16':
+        return replace(data.decode('utf-16-le'), mapping).encode('utf-16-le')
+    if kind == 'launcher':
+        from conda.core.portability import replace_pyzzer_entry_point_shebang
+        for old, new in mapping.items():
+            data = replace_pyzzer_entry_point_shebang(data, old.encode(), new)
+        return data
     if kind == 'pyc':
         code = marshal.loads(data[16:])
         return data[:16] + marshal.dumps(transform(code, mapping))
@@ -97,6 +141,8 @@ def rewrite(data, kind, mapping):
         import msgpack
         value = msgpack.unpackb(data, raw=False, strict_map_key=False)
         return msgpack.packb(transform(value, mapping), use_bin_type=True)
+    if WIN:
+        return replace(data, mapping)
     uris = {Path(old).as_uri(): Path(new).as_uri() for old, new in mapping.items()}
     if kind == 'json':
         mapping = {json.dumps(old)[1:-1]: json.dumps(new, ensure_ascii=False)[1:-1] for old, new in mapping.items()}
@@ -181,13 +227,16 @@ def prefix_hashes(root):
 def capture(home, calibration, artifact, roots):
     if json.loads((home / 'key.json').read_bytes()) != {} or any((home / 'api').iterdir()):
         raise ValueError('Expected an isolated, unused seed home')
-    byte_roots = [os.fsencode(p) for p in roots.values()]
+    forms = path_forms({v: v for v in roots.values()})
+    byte_roots = [os.fsencode(p) for p in forms]
+    wide_roots = [p.encode('utf-16-le') for p in forms] if WIN else []
+    packages = {} if MAC else package_files(home)
     records, inodes, blobs = {}, {}, set()
     native = prefix_hashes(home)
     with tarfile.open(artifact / OVERLAY, 'w:gz', compresslevel=3) as archive:
         for name, p in tree(home):
             st = p.lstat()
-            kind = KINDS[stat.S_IFMT(st.st_mode)]
+            kind = 'junction' if junction(st) else KINDS[stat.S_IFMT(st.st_mode)]
             entry = records[name] = {'type': kind, 'mode': stat.S_IMODE(st.st_mode),
                                      'mtime': st.st_mtime_ns}
             attrs, signed = attributes(p)
@@ -196,8 +245,9 @@ def capture(home, calibration, artifact, roots):
                     raise ValueError(f'Build path in extended attribute: {name}')
                 entry['attributes'] = attrs
             if signed: entry['signed'] = True
-            if kind == 'link':
+            if kind in ('link', 'junction'):
                 entry['to'] = os.readlink(p)
+                if WIN: entry['directory'] = bool(st.st_file_attributes & stat.FILE_ATTRIBUTE_DIRECTORY)
             if kind != 'file':
                 continue
             key = st.st_dev, st.st_ino
@@ -208,9 +258,16 @@ def capture(home, calibration, artifact, roots):
                 inodes[key] = name
             data = p.read_bytes()
             sha = entry['sha'] = digest(data)
-            has_paths = any(root in data for root in byte_roots)
+            has_wide = any(root in data for root in wide_roots)
+            has_paths = has_wide or any(root in data for root in byte_roots)
+            origin, row = packages.get(name, (None, {}))
+            if origin and not name.endswith('.pyc') and sha in (row.get('sha256'), row.get('sha256_in_prefix')):
+                entry['content'] = 'package'
+                entry['package'] = origin
+                entry['file_hash'] = row.get('sha256')
+                continue
             baseline = calibration / name
-            if name.startswith(PREFIX) and not name.endswith('.pyc') and not baseline.is_symlink() and baseline.is_file():
+            if MAC and name.startswith(PREFIX) and not name.endswith('.pyc') and not baseline.is_symlink() and baseline.is_file():
                 calibrated = baseline.read_bytes()
                 # Conda and micromamba use different ad-hoc signatures for the same
                 # linked Mach-O. Accept this only for an unmodified, recorded package file.
@@ -228,8 +285,12 @@ def capture(home, calibration, artifact, roots):
                     content = 'pyc'
                 elif name.endswith('.msgpack'):
                     content = 'msgpack'
-                elif data[:4] in MACH:
+                elif MAC and data[:4] in MACH:
                     content = 'macho'
+                elif WIN and data.startswith(b'MZ') and b'PK\x05\x06' in data and b'#!' in data:
+                    content = 'launcher'
+                elif has_wide and data.startswith((b'\xff\xfe', b'\xfe\xff')):
+                    content = 'utf16'
                 elif b'\x00' not in data or name.startswith('bin/homebrew/cache/tool-selection/'):
                     content = 'json' if name.endswith('.json') else 'text'
                 else:
@@ -240,7 +301,7 @@ def capture(home, calibration, artifact, roots):
                 info.size = len(data)
                 archive.addfile(info, io.BytesIO(data))
                 blobs.add(sha)
-    manifest = {'format': 1, 'platform': 'darwin-arm64', 'roots': roots,
+    manifest = {'format': 1, 'platform': target_name(), 'roots': roots,
                 'engine': json.loads((Path(roots['engine']) / 'package.json').read_bytes())['version'],
                 'release': os.environ['PINOKIONET_VERSION'], 'entries': records}
     with gzip.open(artifact / MANIFEST, 'wt') as out:
@@ -253,7 +314,9 @@ def remove(p):
         mode = p.lstat().st_mode
     except FileNotFoundError:
         return
-    if stat.S_ISDIR(mode):
+    if junction(p.lstat()):
+        os.rmdir(p)
+    elif stat.S_ISDIR(mode):
         shutil.rmtree(p)
     else:
         p.unlink()
@@ -266,7 +329,7 @@ def manifest_at(artifact):
 
 def assemble(stage, final, artifact):
     manifest = manifest_at(artifact)
-    if manifest['format'] != 1 or manifest['platform'] != 'darwin-arm64':
+    if manifest['format'] != 1 or manifest['platform'] != target_name():
         raise ValueError('Unsupported home image')
     # Node can read Electron's app.asar. An external Python process cannot.
     if os.environ['PINOKIOD_VERSION'] != manifest['engine']:
@@ -274,7 +337,10 @@ def assemble(stage, final, artifact):
     dest = {'home': str(final), 'profile': str(Path.home()), 'engine': os.environ['PINOKIOD_ROOT'],
             'temp': os.environ.get('TMPDIR', '/tmp').rstrip('/')}
     mapping = {old: dest[key] for key, old in manifest['roots'].items()}
-    stale = [os.fsencode(p) for p, new in mapping.items() if p != new and not any(p in v for v in dest.values())]
+    forms = path_forms(mapping)
+    old_roots = [p for p, new in forms.items() if p != new and not any(p in v for v in forms.values())]
+    stale = [os.fsencode(p) for p in old_roots] + ([p.encode('utf-16-le') for p in old_roots] if WIN else [])
+    installed = {} if MAC else package_files(stage)
     records = manifest['entries']
     # Assemble authenticated overlay bytes straight into the staging tree. A
     # separate blob directory would write and reopen tens of thousands of files.
@@ -290,14 +356,20 @@ def assemble(stage, final, artifact):
                 remove(p)
             p.mkdir(exist_ok=True)
         elif entry['type'] == 'file':
-            if entry['content'] not in ('native', 'native-prefix'):
+            if entry['content'] not in ('native', 'native-prefix', 'package'):
                 overlays.setdefault(entry['sha'], []).append(name)
                 continue
             if p.is_symlink() or not p.is_file():
                 raise ValueError(f'Missing Constructor file: {name}')
             data = p.read_bytes()
             hashes[name] = digest(data)
-            if entry['content'] == 'native':
+            if entry['content'] == 'package':
+                origin, row = installed.get(name, (None, {}))
+                if origin != entry['package'] or row.get('sha256') != entry['file_hash']:
+                    raise ValueError(f'Different upstream package or file for {name}')
+                if hashes[name] != entry['sha'] and hashes[name] != row.get('sha256_in_prefix'):
+                    raise ValueError(f'Installed package hash mismatch: {name}')
+            elif entry['content'] == 'native':
                 if hashes[name] != entry['sha']:
                     raise ValueError(f'Constructor content mismatch: {name}')
             elif os.fsencode(final) not in data or native_fingerprint(p, data, final) != entry['fingerprint']:
@@ -315,7 +387,7 @@ def assemble(stage, final, artifact):
                 p = stage / name
                 entry = records[name]
                 kind = entry['content']
-                data = rewrite(source, kind, mapping) if kind in ('text', 'json', 'pyc', 'msgpack') else source
+                data = rewrite(source, kind, mapping) if kind in ('text', 'json', 'pyc', 'msgpack', 'launcher', 'utf16') else source
                 remove(p)
                 p.write_bytes(data)
                 if kind == 'macho':
@@ -328,9 +400,14 @@ def assemble(stage, final, artifact):
         raise ValueError('Incomplete home overlay')
     for name, entry in records.items():
         p = stage / name
-        if entry['type'] == 'link':
+        if entry['type'] in ('link', 'junction'):
             remove(p)
-            p.symlink_to(replace(entry['to'], mapping))
+            target = replace(entry['to'], path_forms(mapping) if WIN else mapping)
+            if entry['type'] == 'junction':
+                import _winapi
+                _winapi.CreateJunction(os.path.normpath(target.removeprefix(chr(92)*2+'?'+chr(92))), str(p))
+            else:
+                p.symlink_to(target, target_is_directory=entry.get('directory', False))
         elif entry['type'] == 'hardlink':
             remove(p)
             os.link(stage / entry['to'], p)
@@ -356,14 +433,19 @@ def assemble(stage, final, artifact):
             continue  # Its canonical entry shares the same mode, timestamps and attributes.
         for key, encoded in entry.get('attributes', {}).items():
             data = base64.b64decode(encoded)
-            if libc.setxattr(os.fsencode(p), os.fsencode(key), data, len(data), 0, NOFOLLOW) != 0:
+            if not MAC:
+                os.setxattr(p, key, data, follow_symlinks=False)
+            elif libc.setxattr(os.fsencode(p), os.fsencode(key), data, len(data), 0, NOFOLLOW) != 0:
                 raise OSError(ctypes.get_errno(), str(p))
         if entry.get('signed'):
             check = ['/usr/bin/codesign', '--verify', p]
             if subprocess.run(check, stderr=subprocess.DEVNULL).returncode:
                 subprocess.run(['/usr/bin/codesign', '-s', '-', '-f', p], check=True, stderr=subprocess.PIPE)
                 subprocess.run(check, check=True, stderr=subprocess.PIPE)
-        os.chmod(p, entry['mode'], follow_symlinks=False)
+        if WIN:
+            if entry['type'] not in ('link', 'junction'): os.chmod(p, entry['mode'])
+        elif entry['type'] != 'link' or os.chmod in os.supports_follow_symlinks or MAC:
+            os.chmod(p, entry['mode'], follow_symlinks=False)
         os.utime(p, ns=(entry['mtime'], entry['mtime']), follow_symlinks=False)
     # Reopen the finished filesystem independently of the write operations.
     seen = set()
@@ -373,7 +455,8 @@ def assemble(stage, final, artifact):
         seen.add(name)
         st = p.lstat()
         kind = entry['type']
-        if KINDS[stat.S_IFMT(st.st_mode)] != ('file' if kind == 'hardlink' else kind) or stat.S_IMODE(st.st_mode) != entry['mode']:
+        actual = 'junction' if junction(st) else KINDS[stat.S_IFMT(st.st_mode)]
+        if actual != ('file' if kind == 'hardlink' else kind) or stat.S_IMODE(st.st_mode) != entry['mode']:
             raise ValueError(f'Wrong file type or permissions: {name}')
         if kind == 'file' and st.st_nlink > 1:
             inode = (st.st_dev, st.st_ino)
@@ -382,7 +465,7 @@ def assemble(stage, final, artifact):
             file_inodes.add(inode)
         if entry.get('attributes') and attributes(p)[0] != entry['attributes']:
             raise ValueError(f'Wrong extended attributes: {name}')
-        if kind == 'link' and os.readlink(p) != replace(entry['to'], mapping):
+        if kind in ('link','junction') and os.path.normcase(os.readlink(p)) != os.path.normcase(replace(entry['to'], path_forms(mapping) if WIN else mapping)):
             raise ValueError(f'Wrong link: {name}')
         if kind == 'hardlink' and not p.samefile(stage / entry['to']):
             raise ValueError(f'Wrong hard link: {name}')
