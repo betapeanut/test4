@@ -18,8 +18,6 @@ jobs:
           - {os: windows-2025, source: windows-2022}
     runs-on: ${{ matrix.os }}
     timeout-minutes: 25
-    env:
-      NATIVE_PROBE_ROOT: ${{ runner.temp }}/native-receiver
     steps:
       - uses: actions/checkout@v4
         with:
@@ -46,6 +44,8 @@ jobs:
         run: python -c "import time; print('Transfer seconds',round(time.time()-float(open('download-start.txt').read()),2))"
       - name: Verify the release on a separate Linux host
         if: runner.os == 'Linux'
+        env:
+          NATIVE_PROBE_ROOT: ${{ runner.temp }}/native-receiver
         run: |
           python scripts/probe-native.py receiver
           python scripts/probe-bundle.py verify
