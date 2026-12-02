@@ -1,0 +1,50 @@
+name: Check the Windows restore against a captured seed
+on:
+  push:
+    branches: [verification/windows-helper]
+permissions:
+  contents: read
+  actions: read
+jobs:
+  restore:
+    runs-on: windows-2022
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v4
+        with: {persist-credentials: false}
+      - uses: actions/setup-python@v5
+        with: {python-version: '3.12'}
+      - uses: actions/download-artifact@v4
+        with:
+          name: native-home-windows-2022
+          path: ${{ runner.temp }}/previous
+          run-id: 46793610959
+          github-token: ${{ github.token }}
+      - name: Exercise the revised restorer against the original Windows payload
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $asset = Join-Path $env:RUNNER_TEMP previous
+          $env:TRIAL_ASSET = $asset
+          $env:TRIAL_HOME = Join-Path $env:RUNNER_TEMP 'trial/fresh/selected'
+          $env:TRIAL_ENGINE = Join-Path $env:RUNNER_TEMP 'published'
+          New-Item -ItemType Directory -Path $env:TRIAL_HOME,$env:TRIAL_ENGINE | Out-Null
+          $pkg = (Get-Content package.json | ConvertFrom-Json).dependencies.pinokiod
+          Invoke-WebRequest "https://registry.npmjs.org/pinokiod/$pkg" -OutFile (Join-Path $env:TRIAL_ENGINE 'package.json')
+          $digests = Get-Content "$asset/digests.json" | ConvertFrom-Json -AsHashtable
+          foreach ($name in $digests.Keys) {
+            if ((Get-FileHash "$asset/$name").Hash -ne $digests[$name]) { throw "Original hash differs for $name" }
+          }
+          Copy-Item -Force scripts/home-image.py,scripts/restore.cjs $asset
+          @'
+          const path = require('node:path');
+          const { TRIAL_ASSET, TRIAL_HOME, TRIAL_ENGINE } = process.env;
+          require(path.join(TRIAL_ASSET,'restore.cjs')).restore({home: TRIAL_HOME, engine: TRIAL_ENGINE,
+            progress: s => process.stdout.write(s), verify: async () => {} }).catch(e => { console.error(e); process.exitCode=1 })
+          '@ | node
+          if ($LASTEXITCODE) { throw 'Full file verification failed' }
+          $env:PATH = "$env:TRIAL_HOME/bin/miniforge;$env:TRIAL_HOME/bin/miniforge/Library/bin;$env:PATH"
+          & "$env:TRIAL_HOME/bin/py/env/Scripts/uvicorn.exe" --version
+          if ($LASTEXITCODE) { throw 'uvicorn launch failed' }
+          & "$env:TRIAL_HOME/bin/py/env/Scripts/pip.exe" --version
+          if ($LASTEXITCODE) { throw 'pip launch failed' }
