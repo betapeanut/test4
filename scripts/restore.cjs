@@ -13,7 +13,7 @@ function run(cmd, args, env, progress) {
       progress(data.toString())
     })
     child.once('error', reject)
-    child.once('close', code => code === 0 ? resolve() : reject(new Error(tail || `Restore exited with ${code}`)))
+    child.once('close', (code, signal) => code === 0 ? resolve() : reject(new Error(tail || `Restore stopped with ${signal || code}`)))
   })
 }
 
@@ -46,13 +46,16 @@ async function additions(source, dest, relative, moves) {
 async function restore({ home, engine, verify, beforeCommit = () => {}, progress = () => {} }) {
   const target = await fs.realpath(home)
   const artifact = __dirname
+  const prefix = path.join(target, 'bin/miniforge')
+  if (process.platform === 'linux' && Buffer.byteLength(prefix) > 255) {
+    throw new Error('Choose a shorter home path. The Linux runtime supports 255 bytes including /bin/miniforge.')
+  }
   const work = await fs.mkdtemp(path.join(target, '.pinokio-restore-'))
   const stage = path.join(work, 'home')
   const installed = []
   let clean = true
   try {
     await fs.mkdir(path.join(stage, 'bin'), { recursive: true })
-    const prefix = path.join(target, 'bin/miniforge')
     const env = { ...process.env, PINOKIOD_ROOT: engine, PINOKIOD_VERSION: require(path.join(engine, 'package.json')).version, CONDA_OFFLINE: 'true',
       CONDA_REGISTER_ENVS: 'false', MAMBA_RELOCATE_PREFIX: prefix, PYTHONDONTWRITEBYTECODE: '1' }
     progress('Restoring the managed runtime…\n')

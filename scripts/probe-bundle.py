@@ -57,11 +57,19 @@ def build():
         conf.update(register_python=False)
     else:
         requirements=[]
+        capacities=[]
         for record in (PREFIX/"conda-meta").glob("*.json"):
-            for dep in json.loads(record.read_bytes()).get("depends",[]):
+            pkg=json.loads(record.read_bytes())
+            capacities.extend(len(os.fsencode(row["prefix_placeholder"])) for row in pkg.get("paths_data",{}).get("paths",[])
+                              if row.get("file_mode")=="binary" and row.get("prefix_placeholder"))
+            for dep in pkg.get("depends",[]):
                 if dep.startswith("__glibc"):
                     match=re.search(r">=\s*([0-9.]+)",dep)
                     if match: requirements.append(tuple(map(int,match[1].split("."))))
+        if not capacities or min(capacities)<255:
+            raise RuntimeError("These packages cannot satisfy the published Linux prefix limit")
+        if requirements and max(requirements)>(2,28):
+            raise RuntimeError("These packages require a newer glibc than the Linux bootstrap supports")
         if requirements: conf["virtual_specs"]=["__glibc>="+".".join(map(str,max(requirements)))]
     (recipe/"construct.yaml").write_text(json.dumps(conf))
     builder=Path(os.environ["NATIVE_BUILDER"])
@@ -114,6 +122,7 @@ def verify():
     target1=ROOT/"receiver-one"/"short"
     if WIN:
         parent=Path(os.environ["SystemDrive"]+os.sep)/"Users"/"Public"
+        parent=Path(os.environ.get("NATIVE_SECOND_DRIVE_ROOT",parent))
         loc=Path(tempfile.mkdtemp(prefix="pinokio-verify-",dir=parent))
         target2=loc/"deeper"/"independent"/"on-second-drive"
         assert target1.drive.lower()!=target2.drive.lower(), (target1,target2)

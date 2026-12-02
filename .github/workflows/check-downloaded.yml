@@ -1,0 +1,55 @@
+name: Verify a downloaded native home
+on:
+  push:
+    branches: ['verification/receive-*']
+permissions:
+  contents: read
+  actions: read
+jobs:
+  verify:
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - {os: ubuntu-22.04, source: ubuntu-22.04}
+          - {os: ubuntu-24.04, source: ubuntu-22.04}
+          - {os: ubuntu-24.04-arm, source: ubuntu-24.04-arm}
+          - {os: windows-2022, source: windows-2022}
+          - {os: windows-2025, source: windows-2022}
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 25
+    env:
+      NATIVE_PROBE_ROOT: ${{ runner.temp }}/native-receiver
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@v4
+        with: { node-version: 22 }
+      - uses: actions/setup-python@v5
+        with: { python-version: '3.12' }
+      - name: Identify the producing CI run and start transfer timer
+        id: source
+        shell: bash
+        run: |
+          run=${GITHUB_REF_NAME#verification/receive-}
+          [[ "$run" =~ ^[0-9]+$ ]]
+          echo "run=$run" >> "$GITHUB_OUTPUT"
+          python -c "import time; open('download-start.txt','w').write(str(time.time()))"
+      - uses: actions/download-artifact@v4
+        with:
+          name: native-home-${{ matrix.source }}
+          path: ${{ runner.temp }}/native-receiver/asset/
+          run-id: ${{ steps.source.outputs.run }}
+          github-token: ${{ github.token }}
+      - name: Measure GitHub transfer including extraction
+        run: python -c "import time; print('Transfer seconds',round(time.time()-float(open('download-start.txt').read()),2))"
+      - name: Verify the release on a separate Linux host
+        if: runner.os == 'Linux'
+        run: |
+          python scripts/probe-native.py receiver
+          python scripts/probe-bundle.py verify
+      - name: Verify the release on two drives as a standard Windows user
+        if: runner.os == 'Windows'
+        shell: powershell
+        run: .\scripts\standard-receiver.ps1
