@@ -1,4 +1,4 @@
-"""Build and restore a complete macOS Pinokio home relative to its selected location."""
+"""Build and restore the complete managed Pinokio home at its selected location."""
 import base64
 import ctypes
 from contextlib import ExitStack

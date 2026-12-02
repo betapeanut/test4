@@ -7,12 +7,14 @@ $work = Join-Path (Split-Path $env:RUNNER_TEMP -Qualifier) "\pinokio-receiver-$e
 $other = Join-Path $env:PUBLIC "Documents\pinokio-receiver-$env:GITHUB_RUN_ID"
 New-Item -ItemType Directory -Path $work,$other | Out-Null
 Copy-Item -Recurse ".\scripts" "$work\scripts"
+Copy-Item ".\package.json" "$work\package.json"
 Move-Item "$env:RUNNER_TEMP\native-receiver\asset" "$work\asset"
 $python = (Get-Command python.exe).Source
 $node = Split-Path (Get-Command node.exe).Source
 $body = @"
 `$ErrorActionPreference = 'Stop'
 `$env:PATH = '$node;' + `$env:PATH
+`$env:PINOKIONET_VERSION = '$env:PINOKIONET_VERSION'
 `$env:NATIVE_PROBE_ROOT = '$work'
 `$env:NATIVE_SECOND_DRIVE_ROOT = '$other'
 `$principal = [Security.Principal.WindowsPrincipal]::new([Security.Principal.WindowsIdentity]::GetCurrent())
@@ -29,7 +31,11 @@ foreach ($folder in @($work,$other)) {
     if ($LASTEXITCODE) { throw "Could not grant the test account access to its own home" }
 }
 $exe = "$env:SystemRoot\System32\WindowsPowerShell\v1.0\powershell.exe"
-$proc = Start-Process $exe -Wait -PassThru -Credential $login -WorkingDirectory $work -ArgumentList '-NoProfile','-NonInteractive','-File',"$work\receive.ps1" -RedirectStandardOutput "$work\out.log" -RedirectStandardError "$work\err.log"
+$proc = Start-Process $exe -PassThru -Credential $login -WorkingDirectory $work -ArgumentList '-NoProfile','-NonInteractive','-File',"$work\receive.ps1" -RedirectStandardOutput "$work\out.log" -RedirectStandardError "$work\err.log"
+while (-not $proc.WaitForExit(30000)) {
+    Get-Content "$work\out.log" -Tail 2
+}
+$proc.Refresh()
 Get-Content "$work\out.log" -Tail 90
 Get-Content "$work\err.log" -Tail 35
 if ($proc.ExitCode) { throw "Standard-account receiver returned $($proc.ExitCode)" }

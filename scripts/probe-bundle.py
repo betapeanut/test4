@@ -33,10 +33,46 @@ def sums():
     names=["home.json.gz","home.tar.gz",INSTALLER.name,"home-image.py","restore.cjs","explicit.txt"]
     return {n: hashlib.file_digest((ART/n).open("rb"),"sha256").hexdigest() for n in names}
 
+def build_linux_runtime(lock, env):
+    recipe = ROOT / "recipe"
+    recipe.mkdir(exist_ok=True)
+    requested=json.loads(subprocess.check_output([str(python_at(PREFIX)),"-I","-B","-c","from conda.history import History;import sys,json;print(json.dumps(sorted(map(str,History(sys.prefix).get_requested_specs_map().values()))))"],env=env,text=True))
+    assert requested
+    shutil.copy2(PREFIX/"conda-meta/pinned",recipe/"pinned")
+    conf=dict(name="Bootstrap",version=base["REQUESTED"],installer_type="sh",installer_filename=INSTALLER.name,
+              channels=["conda-forge"],condarc={"channels":["conda-forge"]},environment_file=str(lock),
+              user_requested_specs=requested,extra_files=[{"pinned":"conda-meta/pinned"}],initialize_conda=False,register_envs=False)
+    requirements=[]
+    capacities=[]
+    for record in (PREFIX/"conda-meta").glob("*.json"):
+        pkg=json.loads(record.read_bytes())
+        capacities.extend(len(os.fsencode(row["prefix_placeholder"])) for row in pkg.get("paths_data",{}).get("paths",[])
+                          if row.get("file_mode")=="binary" and row.get("prefix_placeholder"))
+        for dep in pkg.get("depends",[]):
+            if dep.startswith("__glibc"):
+                match=re.search(r">=\s*([0-9.]+)",dep)
+                if match: requirements.append(tuple(map(int,match[1].split("."))))
+    if not capacities or min(capacities)<255:
+        raise RuntimeError("These packages cannot satisfy the published Linux prefix limit")
+    if requirements and max(requirements)>(2,28):
+        raise RuntimeError("These packages require a newer glibc than the Linux bootstrap supports")
+    if requirements: conf["virtual_specs"]=["__glibc>="+".".join(map(str,max(requirements)))]
+    builder = Path(os.environ["NATIVE_BUILDER"])
+    ctor, micro = builder/"bin/constructor", builder/"bin/micromamba"
+    record, = (builder/"conda-meta").glob("micromamba-[0-9]*.json")
+    notices = Path(json.loads(record.read_bytes())["link"]["source"])/"info/licenses"
+    if not (notices/"mamba/LICENSE").is_file():
+        raise RuntimeError("Missing the embedded micromamba distribution's notices")
+    for f in sorted(notices.rglob("*")):
+        if f.is_file():
+            conf["extra_files"].append({str(f):"share/licenses/bootstrap-extractor/"+f.relative_to(notices).as_posix()})
+    (recipe/"construct.yaml").write_text(json.dumps(conf))
+    buildenv=dict(env,CONDA_EXE=str(PREFIX/"bin/conda"))
+    buildenv["PATH"]=str(builder/"bin")+os.pathsep+os.environ["PATH"]
+    run("constructor",[ctor,"--conda-exe",micro,"--output-dir",ART,recipe],buildenv)
+
 def build():
     ART.mkdir(exist_ok=True)
-    recipe=ROOT/"recipe"
-    recipe.mkdir(exist_ok=True)
     env=env_at(SOURCE,ROOT/"source-profile")
     cmd=[str(python_at(PREFIX)),"-I","-B","-m","conda","list","--prefix",str(PREFIX),"--no-pip","--explicit","--sha256"]
     raw=subprocess.check_output(cmd,env=env,text=True).strip().splitlines()
@@ -47,38 +83,9 @@ def build():
         raise RuntimeError("Release contains an unpinned Conda package: "+str([r for r in rows if not re.search(r"#[0-9a-f]{64}$",r)][:3]))
     lock=ART/"explicit.txt"
     lock.write_text("@EXPLICIT\n"+"\n".join(rows)+"\n")
-    requested=json.loads(subprocess.check_output([str(python_at(PREFIX)),"-I","-B","-c","from conda.history import History;import sys,json;print(json.dumps(sorted(map(str,History(sys.prefix).get_requested_specs_map().values()))))"],env=env,text=True))
-    assert requested
-    shutil.copy2(PREFIX/"conda-meta/pinned",recipe/"pinned")
-    conf=dict(name="Bootstrap",version=base["REQUESTED"],installer_type="exe" if WIN else "sh",installer_filename=INSTALLER.name,
-              channels=["conda-forge"],condarc={"channels":["conda-forge"]},environment_file=str(lock),
-              user_requested_specs=requested,extra_files=[{"pinned":"conda-meta/pinned"}],initialize_conda=False,register_envs=False)
-    if WIN:
-        conf.update(register_python=False)
-    else:
-        requirements=[]
-        capacities=[]
-        for record in (PREFIX/"conda-meta").glob("*.json"):
-            pkg=json.loads(record.read_bytes())
-            capacities.extend(len(os.fsencode(row["prefix_placeholder"])) for row in pkg.get("paths_data",{}).get("paths",[])
-                              if row.get("file_mode")=="binary" and row.get("prefix_placeholder"))
-            for dep in pkg.get("depends",[]):
-                if dep.startswith("__glibc"):
-                    match=re.search(r">=\s*([0-9.]+)",dep)
-                    if match: requirements.append(tuple(map(int,match[1].split("."))))
-        if not capacities or min(capacities)<255:
-            raise RuntimeError("These packages cannot satisfy the published Linux prefix limit")
-        if requirements and max(requirements)>(2,28):
-            raise RuntimeError("These packages require a newer glibc than the Linux bootstrap supports")
-        if requirements: conf["virtual_specs"]=["__glibc>="+".".join(map(str,max(requirements)))]
-    (recipe/"construct.yaml").write_text(json.dumps(conf))
-    print("LOCK",len(rows),"packages",conf.get("virtual_specs",[]),flush=True)
+    print("LOCK",len(rows),"packages",flush=True)
     if not WIN:
-        builder=Path(os.environ["NATIVE_BUILDER"])
-        ctor,micro=builder/"bin/constructor",builder/"bin/micromamba"
-        buildenv=dict(env,CONDA_EXE=str(PREFIX/"bin/conda"))
-        buildenv["PATH"]=str(builder/"bin")+os.pathsep+os.environ["PATH"]
-        run("constructor",[ctor,"--conda-exe",micro,"--output-dir",ART,recipe],buildenv)
+        build_linux_runtime(lock,env)
     empty=ROOT/"empty"
     empty.mkdir(exist_ok=True)
     shutil.copy2(SCRIPTS/"home-image.py",ART/"home-image.py")
