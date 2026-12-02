@@ -120,9 +120,18 @@ jobs:
         if: runner.os == 'Windows'
         shell: powershell
         run: .\scripts\standard-receiver.ps1
+  linux-abi:
+    needs: build
+    permissions:
+      contents: read
+      actions: read
+    uses: ./.github/workflows/linux-abi.yml
+    with:
+      run: ${{ format('{0}', github.run_id) }}
+      version: ${{ inputs.version || '' }}
   publish:
     if: inputs.publish && github.ref_name == github.event.repository.default_branch
-    needs: [build, receive]
+    needs: [build, receive, linux-abi]
     permissions:
       actions: read
       contents: write

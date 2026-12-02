@@ -526,9 +526,11 @@ def assemble(stage, final, artifact):
             if subprocess.run(check, stderr=subprocess.DEVNULL).returncode:
                 subprocess.run(['/usr/bin/codesign', '-s', '-', '-f', p], check=True, stderr=subprocess.PIPE)
                 subprocess.run(check, check=True, stderr=subprocess.PIPE)
-        if WIN:
-            if entry['type'] not in ('link', 'junction'): os.chmod(p, entry['mode'])
-        elif entry['type'] != 'link' or os.chmod in os.supports_follow_symlinks or MAC:
+        if entry['type'] not in ('link', 'junction'):
+            os.chmod(p, entry['mode'])
+        elif not WIN and stat.S_IMODE(p.lstat().st_mode) != entry['mode']:
+            # Most Linux filesystems give symlinks mode 0777. Older glibc
+            # versions reject AT_SYMLINK_NOFOLLOW even on ordinary files.
             os.chmod(p, entry['mode'], follow_symlinks=False)
         os.utime(p, ns=(entry['mtime'], entry['mtime']), follow_symlinks=False)
     # Reopen the finished filesystem independently of the write operations.

@@ -61,43 +61,19 @@ jobs:
         if: runner.os == 'Windows'
         shell: powershell
         run: .\scripts\standard-receiver.ps1
-  oldest-glibc:
-    strategy:
-      fail-fast: false
-      matrix:
-        include:
-          - {os: ubuntu-22.04, source: ubuntu-22.04}
-          - {os: ubuntu-24.04-arm, source: ubuntu-24.04-arm}
-    runs-on: ${{ matrix.os }}
-    timeout-minutes: 25
-    container: almalinux:8
-    defaults:
-      run:
-        shell: bash
+  producer:
+    runs-on: ubuntu-latest
+    outputs:
+      run: ${{ steps.source.outputs.run }}
     steps:
-      - name: Install test dependencies on AlmaLinux 8
-        run: |
-          dnf -qy install tar gzip unzip git which procps-ng python3.11 gcc-toolset-13-gcc-c++ make
-          echo '/opt/rh/gcc-toolset-13/root/usr/bin' >> "$GITHUB_PATH"
-      - uses: actions/checkout@v4
-        with: { persist-credentials: false }
-      - uses: actions/setup-node@v4
-        with: { node-version: 22 }
       - id: source
+        shell: bash
         run: |
           run=${GITHUB_REF_NAME##*-}
           [[ "$run" =~ ^[0-9]+$ ]]
           echo "run=$run" >> "$GITHUB_OUTPUT"
-          getconf GNU_LIBC_VERSION
-      - uses: actions/download-artifact@v4
-        with:
-          name: native-home-${{ matrix.source }}
-          path: ${{ runner.temp }}/native-receiver/asset/
-          run-id: ${{ steps.source.outputs.run }}
-          github-token: ${{ github.token }}
-      - name: Install the wrapper and run the restored home
-        env:
-          NATIVE_PROBE_ROOT: ${{ runner.temp }}/native-receiver
-        run: |
-          python3.11 scripts/probe-native.py receiver
-          python3.11 scripts/probe-bundle.py verify
+  linux-abi:
+    needs: producer
+    uses: ./.github/workflows/linux-abi.yml
+    with:
+      run: ${{ needs.producer.outputs.run }}
