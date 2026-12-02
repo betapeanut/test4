@@ -224,6 +224,54 @@ def prefix_hashes(root):
     return result
 
 
+def relocate_uv_launcher(file, mapping):
+    # uv 0.13 stores its interpreter and zipped entry point as named Windows resources.
+    import zipfile
+    k = ctypes.WinDLL('kernel32', use_last_error=True)
+    handle, wide, word, dword = ctypes.c_void_p, ctypes.c_wchar_p, ctypes.c_ushort, ctypes.c_uint32
+    def api(name, result, *args):
+        fn = getattr(k, name)
+        fn.restype, fn.argtypes = result, args
+        return fn
+    def need(value):
+        if not value: raise ctypes.WinError(ctypes.get_last_error())
+        return value
+    mod = need(api('LoadLibraryExW', handle, wide, handle, dword)(str(file), None, 2))
+    changes = {}
+    try:
+        for field in ('UV_PYTHON_PATH', 'UV_SCRIPT_DATA'):
+            res = api('FindResourceW', handle, handle, wide, handle)(mod, field, 10)
+            if not res and field == 'UV_SCRIPT_DATA': continue
+            need(res)
+            size = api('SizeofResource', dword, handle, handle)(mod, res)
+            data = need(api('LoadResource', handle, handle, handle)(mod, res))
+            value = ctypes.string_at(need(api('LockResource', handle, handle)(data)), size)
+            forms = path_forms(mapping)
+            if field == 'UV_PYTHON_PATH':
+                changes[field] = replace(value.decode('utf8'), forms).encode('utf8')
+            elif any(old.encode() in value for old in forms):
+                result = io.BytesIO()
+                with zipfile.ZipFile(io.BytesIO(value)) as src, zipfile.ZipFile(result, 'w') as dst:
+                    for item in src.infolist():
+                        entry = src.read(item)
+                        if item.filename == '__main__.py':
+                            entry = replace(entry.decode('utf8'), forms).encode('utf8')
+                        dst.writestr(item, entry)
+                changes[field] = result.getvalue()
+    finally:
+        need(api('FreeLibrary', ctypes.c_int, handle)(mod))
+    h = need(api('BeginUpdateResourceW', handle, wide, ctypes.c_int)(str(file), 0))
+    end = api('EndUpdateResourceW', ctypes.c_int, handle, ctypes.c_int)
+    try:
+        for field, value in changes.items():
+            buf = ctypes.create_string_buffer(value)
+            need(api('UpdateResourceW', ctypes.c_int, handle, handle, wide, word, handle, dword)(h, 10, field, 0, buf, len(value)))
+    except BaseException:
+        end(h, 1)
+        raise
+    need(end(h, 0))
+
+
 def capture(home, calibration, artifact, roots):
     if json.loads((home / 'key.json').read_bytes()) != {} or any((home / 'api').iterdir()):
         raise ValueError('Expected an isolated, unused seed home')
@@ -287,6 +335,8 @@ def capture(home, calibration, artifact, roots):
                     content = 'msgpack'
                 elif MAC and data[:4] in MACH:
                     content = 'macho'
+                elif WIN and data.startswith(b'MZ') and 'UV_PYTHON_PATH'.encode('utf-16-le') in data:
+                    content = 'uv-launcher'
                 elif WIN and data.startswith(b'MZ') and b'PK\x05\x06' in data and b'#!' in data:
                     content = 'launcher'
                 elif has_wide and data.startswith((b'\xff\xfe', b'\xfe\xff')):
@@ -390,6 +440,9 @@ def assemble(stage, final, artifact):
                 data = rewrite(source, kind, mapping) if kind in ('text', 'json', 'pyc', 'msgpack', 'launcher', 'utf16') else source
                 remove(p)
                 p.write_bytes(data)
+                if kind == 'uv-launcher':
+                    relocate_uv_launcher(p, mapping)
+                    data = p.read_bytes()
                 if kind == 'macho':
                     relocate_macho(p, mapping)
                     data = p.read_bytes()

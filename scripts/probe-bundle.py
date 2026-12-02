@@ -54,7 +54,7 @@ def build():
               channels=["conda-forge"],condarc={"channels":["conda-forge"]},environment_file=str(lock),
               user_requested_specs=requested,extra_files=[{"pinned":"conda-meta/pinned"}],initialize_conda=False,register_envs=False)
     if WIN:
-        conf.update(register_python=False, check_path_length=False)
+        conf.update(register_python=False)
     else:
         requirements=[]
         for record in (PREFIX/"conda-meta").glob("*.json"):
@@ -72,7 +72,8 @@ def build():
     buildenv["PATH"] = os.pathsep.join([str(builder/("Library/bin" if WIN else "bin")),str(builder/"Scripts"),str(builder),os.environ["PATH"]])
     buildenv["CONDA_EXE"]=str(PREFIX/("Scripts/conda.exe" if WIN else "bin/conda"))
     print("LOCK",len(rows),"packages",conf.get("virtual_specs",[]),flush=True)
-    run("constructor",[ctor,"--conda-exe",micro,"--output-dir",ART,recipe],buildenv)
+    extractor=[] if WIN else ["--conda-exe",micro]
+    run("constructor",[ctor,*extractor,"--output-dir",ART,recipe],buildenv)
     empty=ROOT/"empty"
     empty.mkdir(exist_ok=True)
     shutil.copy2(SCRIPTS/"home-image.py",ART/"home-image.py")

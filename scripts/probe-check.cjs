@@ -71,6 +71,11 @@ async function main() {
   assert.equal(canonical(ref),canonical(bin(prefix,'node')))
   for (const [name,flag] of [['git','--version'],['ffmpeg','-version'],['uv','--version']]) console.log('TOOL',name,run(bin(prefix,name),[flag]).split(/\r?\n/)[0])
   run(bin(helper,'python'),['-I','-c','import fastapi,uvicorn,importlib_metadata'])
+  if (win) {
+    run(bin(helper,'uvicorn'), ['--version'])
+    assert.match(run(bin(prefix,'pip'), ['--version']), /pip /)
+    assert.match(run(bin(helper,'pip'), ['--version']), /pip /)
+  }
   const cliDir=path.join(home,win?'bin/npm':'bin/npm/bin')
   for (const [name,flag] of [['bluefairy','--version'],['pterm','--help']]) run(path.join(cliDir,name+(win?'.cmd':'')),[flag])
   const trial=fs.mkdtempSync(path.join(os.tmpdir(),'native-venv-')), venv=path.join(trial,'env')
