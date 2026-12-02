@@ -1,0 +1,37 @@
+name: Compare ordinary Windows paths with the stock installer
+on:
+  push:
+    branches: [verification/windows-path-policy]
+permissions:
+  contents: read
+  actions: read
+jobs:
+  compare:
+    runs-on: windows-2022
+    timeout-minutes: 25
+    strategy:
+      fail-fast: false
+      matrix:
+        method: [quick, scratch]
+    steps:
+      - uses: actions/checkout@v4
+        with: {persist-credentials: false}
+      - uses: actions/setup-node@v4
+        with: {node-version: 22}
+      - uses: actions/setup-python@v5
+        with: {python-version: '3.12'}
+      - uses: actions/download-artifact@v4
+        with:
+          name: native-home-windows-2022
+          path: ${{ runner.temp }}/native-receiver/asset
+          run-id: 46799133984
+          github-token: ${{ github.token }}
+      - name: Compare the selected home with the Windows long-path setting off
+        shell: powershell
+        env:
+          POLICY_TEST_METHOD: ${{ matrix.method }}
+        run: |
+          $registry = 'HKLM:\SYSTEM\CurrentControlSet\Control\FileSystem'
+          Write-Output ('Initial Windows long-path setting ' + (Get-ItemProperty $registry).LongPathsEnabled)
+          Set-ItemProperty $registry LongPathsEnabled 0
+          .\scripts\standard-receiver.ps1
