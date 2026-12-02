@@ -43,7 +43,6 @@ async function main() {
   const server=new Server({store:{store:{}},agent:'web',portal:'',newsfeed:''})
   server.port=43217
   await server.start({debug:true})
-  await server.kernel.sysReady
   assert.equal(canonical(server.kernel.homedir),canonical(home))
   const identity = path.join(home, '.pinokio-place')
   if (process.argv[2] === 'prime') {
@@ -52,6 +51,7 @@ async function main() {
     fs.writeFileSync(path.join(os.homedir(), 'selected-place'), fs.readFileSync(identity))
     return
   }
+  await server.kernel.sysReady
   if (process.env.NATIVE_CHECK_PLACE === '1') {
     assert.deepEqual(fs.readFileSync(identity), fs.readFileSync(path.join(os.homedir(), 'selected-place')))
   }

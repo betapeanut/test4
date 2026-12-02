@@ -23,7 +23,9 @@ Write-Output ('Receiver account ' + [Security.Principal.WindowsIdentity]::GetCur
 & '$python' '$work\scripts\probe-native.py' receiver
 if (`$LASTEXITCODE) { exit `$LASTEXITCODE }
 & '$python' '$work\scripts\probe-bundle.py' verify
-exit `$LASTEXITCODE
+if (`$LASTEXITCODE) { exit `$LASTEXITCODE }
+Set-Content '$work\verified.txt' 'passed'
+exit 0
 "@
 $body | Set-Content "$work\receive.ps1"
 foreach ($folder in @($work,$other)) {
@@ -38,4 +40,6 @@ while (-not $proc.WaitForExit(30000)) {
 $proc.Refresh()
 Get-Content "$work\out.log" -Tail 90
 Get-Content "$work\err.log" -Tail 35
-if ($proc.ExitCode) { throw "Standard-account receiver returned $($proc.ExitCode)" }
+if (!(Test-Path "$work\verified.txt") -or $proc.ExitCode -ne 0 -and $null -ne $proc.ExitCode) {
+    throw "Standard-account receiver failed to verify both folders"
+}

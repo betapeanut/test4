@@ -251,6 +251,8 @@ def relocate_uv_launcher(file, mapping):
         return value
     mod = need(api('LoadLibraryExW', handle, wide, handle, dword)(str(file), None, 2))
     changes = {}
+    originals = {}
+    forms = path_forms(mapping)
     try:
         for field in ('UV_PYTHON_PATH', 'UV_SCRIPT_DATA'):
             res = api('FindResourceW', handle, handle, wide, handle)(mod, field, 10)
@@ -259,10 +261,10 @@ def relocate_uv_launcher(file, mapping):
             size = api('SizeofResource', dword, handle, handle)(mod, res)
             data = need(api('LoadResource', handle, handle, handle)(mod, res))
             value = ctypes.string_at(need(api('LockResource', handle, handle)(data)), size)
-            forms = path_forms(mapping)
+            originals[field] = value
             if field == 'UV_PYTHON_PATH':
                 changes[field] = replace(value.decode('utf8'), forms).encode('utf8')
-            elif any(old.encode() in value for old in forms):
+            else:
                 result = io.BytesIO()
                 with zipfile.ZipFile(io.BytesIO(value)) as src, zipfile.ZipFile(result, 'w') as dst:
                     for item in src.infolist():
@@ -273,6 +275,16 @@ def relocate_uv_launcher(file, mapping):
                 changes[field] = result.getvalue()
     finally:
         need(api('FreeLibrary', ctypes.c_int, handle)(mod))
+    # uv's producer puts these resources in a separate .pedata section.
+    # Windows can move its resource directory while retaining the old section.
+    # Clear the two old values first, including the ZIP that Python might open
+    # by scanning from the end of the executable. Keep every other resource.
+    image = file.read_bytes()
+    for value in sorted(originals.values(), key=len, reverse=True):
+        if not value or image.count(value) != 1:
+            raise ValueError(f'Cannot identify the uv resource in {file}')
+        image = image.replace(value, bytes(len(value)), 1)
+    file.write_bytes(image)
     h = need(api('BeginUpdateResourceW', handle, wide, ctypes.c_int)(str(file), 0))
     end = api('EndUpdateResourceW', ctypes.c_int, handle, ctypes.c_int)
     try:
@@ -283,6 +295,10 @@ def relocate_uv_launcher(file, mapping):
         end(h, 1)
         raise
     need(end(h, 0))
+    if 'UV_SCRIPT_DATA' in changes:
+        with zipfile.ZipFile(file) as launcher, zipfile.ZipFile(io.BytesIO(changes['UV_SCRIPT_DATA'])) as expected:
+            if launcher.read('__main__.py') != expected.read('__main__.py'):
+                raise ValueError(f'Python cannot read the relocated uv script in {file}')
 
 
 def capture(home, calibration, artifact, roots):
