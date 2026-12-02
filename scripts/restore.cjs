@@ -62,15 +62,15 @@ async function restore({ home, engine, verify, beforeCommit = () => {}, progress
     const stagedPrefix = path.join(stage, 'bin/miniforge')
     if (process.platform === 'win32') {
       const tar = path.join(process.env.SystemRoot, 'System32', 'tar.exe')
-      await run(tar, ['-xzf', path.join(artifact, 'windows-home.tar.gz'), '-C', stage], env, progress)
+      await run(tar, ['-xzf', path.toNamespacedPath(path.join(artifact, 'windows-home.tar.gz')), '-C', path.toNamespacedPath(stage)], env, progress)
       env.PATH = [stagedPrefix, path.join(stagedPrefix, 'Library/bin'), env.PATH].join(path.delimiter)
     } else {
       const installer = process.platform === 'darwin' ? 'bootstrap.sh' : 'runtime.sh'
       await run('/bin/bash', [path.join(artifact, installer), '-b', '-p', stagedPrefix], env, progress)
     }
     const python = path.join(stagedPrefix, process.platform === 'win32' ? 'python.exe' : 'bin/python')
-    await run(python, ['-I', '-B', path.join(artifact, 'home-image.py'),
-      'assemble', stage, target, artifact], env, progress)
+    await run(path.toNamespacedPath(python), ['-I', '-B', path.toNamespacedPath(path.join(artifact, 'home-image.py')),
+      'assemble', stage, target, path.toNamespacedPath(artifact)], env, progress)
     await beforeCommit()
     const bin = path.join(target, 'bin')
     const oldBin = await stat(bin)

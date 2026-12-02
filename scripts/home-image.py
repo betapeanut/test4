@@ -458,6 +458,16 @@ def assemble(stage, final, artifact):
     if stage != final:
         old_roots.extend(path_forms({str(stage):str(final)}))
     stale = [os.fsencode(p) for p in old_roots] + ([p.encode('utf-16-le') for p in old_roots] if WIN else [])
+    if WIN:
+        # The temporary directory makes paths longer than the user's final
+        # installation. Use extended Win32 paths for private filesystem I/O,
+        # even when the machine's long-path policy is off.
+        namespace = "\\\\?\\"
+        name = str(stage)
+        if not name.startswith(namespace):
+            if name.startswith("\\\\"):
+                name = "UNC\\" + name[2:]
+            stage = Path(namespace + name)
     installed = {} if MAC or WIN else package_files(stage)
     records = manifest['entries']
     # Assemble authenticated overlay bytes straight into the staging tree. A
