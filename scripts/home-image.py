@@ -15,6 +15,7 @@ import stat
 import subprocess
 import sys
 import tarfile
+import tempfile
 import struct
 import types
 from pathlib import Path
@@ -413,7 +414,7 @@ def assemble(stage, final, artifact):
     if os.environ['PINOKIOD_VERSION'] != manifest['engine']:
         raise ValueError('This home was built for a different pinokiod version')
     dest = {'home': str(final), 'profile': str(Path.home()), 'engine': os.environ['PINOKIOD_ROOT'],
-            'temp': os.environ.get('TMPDIR', '/tmp').rstrip('/')}
+            'temp': os.path.normpath(os.environ.get('TMPDIR') or tempfile.gettempdir())}
     mapping = {old: dest[key] for key, old in manifest['roots'].items()}
     forms = path_forms(mapping)
     old_roots = [p for p, new in forms.items() if p != new and not any(p in v for v in forms.values())]

@@ -108,6 +108,7 @@ def restore(home,profile):
     if home.exists(): raise RuntimeError("Expected unused test prefix: "+str(home))
     home.mkdir(parents=True)
     env=env_at(home,profile,True)
+    if WIN: env.pop("TMPDIR",None)
     node=os.environ.get("PROBE_NODE") or shutil.which("node")
     run("prime-"+home.name,[node,SCRIPTS/"probe-check.cjs","prime"],env)
     started=time.monotonic()

@@ -1,12 +1,13 @@
 name: Verify a downloaded native home
 on:
   push:
-    branches: ['verification/receive-*']
+    branches: ['verification/receive-*', 'verification/glibc-*']
 permissions:
   contents: read
   actions: read
 jobs:
   verify:
+    if: startsWith(github.ref_name, 'verification/receive-')
     strategy:
       fail-fast: false
       matrix:
@@ -33,7 +34,7 @@ jobs:
           GH_TOKEN: ${{ github.token }}
           ASSET: native-home-${{ matrix.source }}
         run: |
-          run=${GITHUB_REF_NAME#verification/receive-}
+          run=${GITHUB_REF_NAME##*-}
           [[ "$run" =~ ^[0-9]+$ ]]
           echo "run=$run" >> "$GITHUB_OUTPUT"
           for attempt in {1..70}; do
@@ -75,14 +76,16 @@ jobs:
         shell: bash
     steps:
       - name: Install test dependencies on AlmaLinux 8
-        run: dnf -qy install tar gzip unzip git which procps-ng python3.11 gcc-c++ make
+        run: |
+          dnf -qy install tar gzip unzip git which procps-ng python3.11 gcc-toolset-13-gcc-c++ make
+          echo '/opt/rh/gcc-toolset-13/root/usr/bin' >> "$GITHUB_PATH"
       - uses: actions/checkout@v4
         with: { persist-credentials: false }
       - uses: actions/setup-node@v4
         with: { node-version: 22 }
       - id: source
         run: |
-          run=${GITHUB_REF_NAME#verification/receive-}
+          run=${GITHUB_REF_NAME##*-}
           [[ "$run" =~ ^[0-9]+$ ]]
           echo "run=$run" >> "$GITHUB_OUTPUT"
           getconf GNU_LIBC_VERSION
