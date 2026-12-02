@@ -19,7 +19,7 @@ jobs:
       - name: Select the Windows candidate from the producing run
         env:
           GH_TOKEN: ${{ github.token }}
-          PRODUCER: '46798241658'
+          PRODUCER: '46798766523'
         shell: bash
         run: |
           node --input-type=module <<'JS'
