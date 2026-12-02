@@ -35,7 +35,11 @@ jobs:
           foreach ($name in $digests.Keys) {
             if ((Get-FileHash "$asset/$name").Hash -ne $digests[$name]) { throw "Original hash differs for $name" }
           }
-          Copy-Item -Force scripts/home-image.py,scripts/restore.cjs $asset
+          foreach ($name in @('home-image.py','restore.cjs')) {
+            Copy-Item -Force "scripts/$name" $asset
+            $digests[$name] = (Get-FileHash "$asset/$name").Hash.ToLowerInvariant()
+          }
+          $digests | ConvertTo-Json | Set-Content "$asset/digests.json" -Encoding utf8NoBOM
           @'
           const path = require('node:path');
           const { TRIAL_ASSET, TRIAL_HOME, TRIAL_ENGINE } = process.env;
@@ -48,6 +52,12 @@ jobs:
           if ($LASTEXITCODE) { throw 'uvicorn launch failed' }
           & "$env:TRIAL_HOME/bin/py/env/Scripts/pip.exe" --version
           if ($LASTEXITCODE) { throw 'pip launch failed' }
+      - uses: actions/upload-artifact@v4
+        with:
+          name: native-home-windows-2022
+          path: ${{ runner.temp }}/previous/
+          compression-level: 0
+          retention-days: 1
   standard:
     strategy:
       fail-fast: false
