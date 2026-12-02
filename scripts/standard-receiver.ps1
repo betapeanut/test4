@@ -2,7 +2,7 @@ $ErrorActionPreference = 'Stop'
 $account = 'PinokioTrial'
 $password = ConvertTo-SecureString (([guid]::NewGuid().ToString()) + '!Px9') -AsPlainText -Force
 $user = New-LocalUser -Name $account -Password $password -AccountNeverExpires
-$login = New-Object System.Management.Automation.PSCredential(".`$account", $password)
+$login = [System.Management.Automation.PSCredential]::new(('{0}\{1}' -f $env:COMPUTERNAME, $account), $password)
 $work = Join-Path (Split-Path $env:RUNNER_TEMP -Qualifier) "\pinokio-receiver-$env:GITHUB_RUN_ID"
 $other = Join-Path $env:PUBLIC "Documents\pinokio-receiver-$env:GITHUB_RUN_ID"
 New-Item -ItemType Directory -Path $work,$other | Out-Null
