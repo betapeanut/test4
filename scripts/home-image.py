@@ -16,7 +16,6 @@ import subprocess
 import sys
 import tarfile
 import tempfile
-import struct
 import types
 from pathlib import Path
 
@@ -188,63 +187,6 @@ def relocate_macho(file, mapping):
     subprocess.run(['/usr/bin/codesign', '--verify', file], check=True, stderr=subprocess.PIPE)
 
 
-def macho_payload(file, data):
-    # Hash the Mach-O bytes directly. Apple's signing tools on different
-    # macOS releases generate different headers when stripping signatures.
-    # Only the signature blob and its __LINKEDIT reservation are variable.
-    if data[:4] != b'\xcf\xfa\xed\xfe':
-        raise ValueError(f'Unsupported native Mach-O format in {file}')
-    commands, = struct.unpack_from('<I', data, 16)
-    offset = 32
-    signature = segment = None
-    for _ in range(commands):
-        command, size = struct.unpack_from('<II', data, offset)
-        if size < 8 or offset + size > len(data):
-            raise ValueError(f'Invalid Mach-O load command in {file}')
-        if command == 0x1d:  # LC_CODE_SIGNATURE
-            signature = offset
-        elif command == 0x19 and data[offset+8:offset+24].rstrip(b'\0') == b'__LINKEDIT':
-            segment = offset
-        offset += size
-    cpu_type, = struct.unpack_from('<I', data, 4)
-    if signature is None and segment is not None and cpu_type == 0x01000007:  # CPU_TYPE_X86_64
-        # Intel packages may ship unsigned. Compare their complete payload.
-        return data
-    if signature is None or segment is None:
-        raise ValueError(f'Missing signature or __LINKEDIT in {file}')
-    subprocess.run(['/usr/bin/codesign', '--verify', file], check=True, stderr=subprocess.PIPE)
-    end, signed_bytes = struct.unpack_from('<II', data, signature + 8)
-    fileoff, = struct.unpack_from('<Q', data, segment + 40)
-    if not fileoff <= end <= len(data) or end + signed_bytes > len(data) or any(data[end+signed_bytes:]):
-        raise ValueError(f'Invalid signature range in {file}')
-    unsigned = bytearray(data[:end])
-    struct.pack_into('<II', unsigned, signature + 8, 0, 0)
-    struct.pack_into('<Q', unsigned, segment + 32, end - fileoff)
-    struct.pack_into('<Q', unsigned, segment + 48, end - fileoff)
-    return bytes(unsigned)
-
-
-def native_fingerprint(file, data, home):
-    # Native prefix slots retain their byte width. Normalize each C string and
-    # its padding, leaving the rest of the file byte-for-byte comparable to seed.
-    if data[:4] in MACH:
-        data = macho_payload(file, data)
-    prefix = os.fsencode(home)
-    def normalize(match):
-        raw = match[0].rstrip(b'\0').replace(prefix, b'@')
-        return raw.ljust(len(match[0]), b'\0')
-    return digest(re.sub(re.escape(prefix) + b'[^\0]*\0+', normalize, data))
-
-
-def prefix_hashes(root):
-    result = {}
-    for record in (root / PREFIX / 'conda-meta').glob('*.json'):
-        for entry in json.loads(record.read_bytes()).get('paths_data', {}).get('paths', []):
-            if entry.get('sha256_in_prefix'):
-                result[PREFIX + entry['_path']] = entry['sha256_in_prefix']
-    return result
-
-
 def relocate_uv_launcher(file, mapping):
     # uv 0.13 stores its interpreter and zipped entry point as named Windows resources.
     import zipfile
@@ -309,15 +251,14 @@ def relocate_uv_launcher(file, mapping):
                 raise ValueError(f'Python cannot read the relocated uv script in {file}')
 
 
-def capture(home, calibration, artifact, roots):
+def capture(home, artifact, roots):
     if json.loads((home / 'key.json').read_bytes()) != {} or any((home / 'api').iterdir()):
         raise ValueError('Expected an isolated, unused seed home')
     forms = path_forms({v: v for v in roots.values()})
     byte_roots = [os.fsencode(p) for p in forms]
     wide_roots = [p.encode('utf-16-le') for p in forms] if WIN else []
-    packages = {} if MAC or WIN else package_files(home)
+    packages = {} if WIN else package_files(home)
     records, inodes, blobs = {}, {}, set()
-    native = prefix_hashes(home) if MAC else {}
     with ExitStack() as stack:
         archive = stack.enter_context(tarfile.open(artifact / OVERLAY, 'w:gz', compresslevel=3))
         if WIN:
@@ -367,19 +308,6 @@ def capture(home, calibration, artifact, roots):
                 entry['package'] = origin
                 entry['file_hash'] = row.get('sha256')
                 continue
-            baseline = calibration / name
-            if MAC and name.startswith(PREFIX) and not name.endswith('.pyc') and not baseline.is_symlink() and baseline.is_file():
-                calibrated = baseline.read_bytes()
-                # Conda and micromamba use different ad-hoc signatures for the same
-                # linked Mach-O. Accept this only for an unmodified, recorded package file.
-                if not has_paths and calibrated == data:
-                    entry['content'] = 'native'
-                    continue
-                if b'\0' in data and has_paths and (calibrated == data or
-                        (data[:4] in MACH and native.get(name) == sha and os.fsencode(home) in calibrated)):
-                    entry['content'] = 'native-prefix'
-                    entry['fingerprint'] = native_fingerprint(p, data, home)
-                    continue
             content = 'blob'
             if has_paths:
                 if name.endswith('.pyc'):
@@ -404,7 +332,7 @@ def capture(home, calibration, artifact, roots):
                 info.size = len(data)
                 archive.addfile(info, io.BytesIO(data))
                 blobs.add(sha)
-    manifest = {'format': 1, 'platform': target_name(), 'roots': roots,
+    manifest = {'format': 2, 'platform': target_name(), 'roots': roots,
                 'engine': json.loads((Path(roots['engine']) / 'package.json').read_bytes())['version'],
                 'release': os.environ['PINOKIONET_VERSION'], 'entries': records}
     with gzip.open(artifact / MANIFEST, 'wt') as out:
@@ -453,7 +381,7 @@ def manifest_at(artifact):
 
 def assemble(stage, final, artifact):
     manifest = manifest_at(artifact)
-    if manifest['format'] != 1 or manifest['platform'] != target_name():
+    if manifest['format'] != 2 or manifest['platform'] != target_name():
         raise ValueError('Unsupported home image')
     # Node can read Electron's app.asar. An external Python process cannot.
     if os.environ['PINOKIOD_VERSION'] != manifest['engine']:
@@ -476,7 +404,7 @@ def assemble(stage, final, artifact):
             if name.startswith("\\\\"):
                 name = "UNC\\" + name[2:]
             stage = Path(namespace + name)
-    installed = {} if MAC or WIN else package_files(stage)
+    installed = {} if WIN else package_files(stage)
     records = manifest['entries']
     # Assemble authenticated overlay bytes straight into the staging tree. A
     # separate blob directory would write and reopen tens of thousands of files.
@@ -492,7 +420,7 @@ def assemble(stage, final, artifact):
                 remove(p)
             p.mkdir(exist_ok=True)
         elif entry['type'] == 'file':
-            if entry['content'] not in ('native', 'native-prefix', 'package'):
+            if entry['content'] not in ('native', 'package'):
                 overlays.setdefault(entry['sha'], []).append(name)
                 continue
             if p.is_symlink() or not p.is_file():
@@ -505,11 +433,8 @@ def assemble(stage, final, artifact):
                     raise ValueError(f'Different upstream package or file for {name}')
                 if hashes[name] != entry['sha'] and hashes[name] != row.get('sha256_in_prefix'):
                     raise ValueError(f'Installed package hash mismatch: {name}')
-            elif entry['content'] == 'native':
-                if hashes[name] != entry['sha']:
-                    raise ValueError(f'Constructor content mismatch: {name}')
-            elif os.fsencode(final) not in data or native_fingerprint(p, data, final) != entry['fingerprint']:
-                raise ValueError(f'Linked bytes differ from the captured package: {name}')
+            elif hashes[name] != entry['sha']:
+                raise ValueError(f'Archive content mismatch: {name}')
             if any(root in data for root in stale):
                 raise ValueError(f'Build path remains in {name}')
     with tarfile.open(artifact / OVERLAY, 'r|gz') as archive:
@@ -639,8 +564,8 @@ def assemble(stage, final, artifact):
 if __name__ == '__main__':
     action, *args = sys.argv[1:]
     if action == 'capture':
-        home, calibration, artifact, profile, temp = map(Path, args)
-        capture(home, calibration, artifact, {'home': str(home), 'profile': str(profile),
+        home, artifact, profile, temp = map(Path, args)
+        capture(home, artifact, {'home': str(home), 'profile': str(profile),
                 'engine': os.environ['PINOKIOD_ROOT'], 'temp': str(temp)})
     elif action == 'assemble':
         assemble(*map(Path, args))

@@ -47,17 +47,11 @@ jobs:
       - uses: actions/setup-node@v4
         with: { node-version: 22 }
       - uses: actions/setup-python@v5
-        if: runner.os != 'macOS'
         with: { python-version: '3.12' }
 
-      - name: Install the published wrapper on macOS
-        if: runner.os == 'macOS'
+      - name: Populate a fresh Pinokio home
         env:
           MACOS_ARCH: ${{ matrix.arch }}
-        run: bash scripts/install-release.sh
-      - name: Create a fresh Windows or Linux home
-        if: runner.os != 'macOS'
-        env:
           NATIVE_PROBE_ROOT: ${{ runner.temp }}/native-probe
         run: python scripts/probe-native.py seed
       - name: Install Constructor
@@ -70,13 +64,7 @@ jobs:
             -c conda-forge python=3.12 constructor=3.17.3 conda-standalone=26.10.0 micromamba=2.10.0=0
           init-shell: none
           generate-run-shell: false
-      - name: Build the macOS home
-        if: runner.os == 'macOS'
-        env:
-          CONSTRUCTOR_EXE: ${{ steps.builder.outputs.environment-path }}/bin/constructor
-        run: bash scripts/build-bootstrap.sh
-      - name: Build the Windows or Linux home
-        if: runner.os != 'macOS'
+      - name: Package the home
         env:
           NATIVE_PROBE_ROOT: ${{ runner.temp }}/native-probe
           NATIVE_BUILDER: ${{ steps.builder.outputs.environment-path }}
@@ -84,7 +72,7 @@ jobs:
       - uses: actions/upload-artifact@v4
         with:
           name: ${{ matrix.asset }}
-          path: ${{ runner.temp }}/${{ runner.os == 'macOS' && 'bootstrap-pilot/artifact' || 'native-probe/asset' }}
+          path: ${{ runner.temp }}/native-probe/asset
           compression-level: 0
           if-no-files-found: error
           overwrite: true
@@ -114,16 +102,11 @@ jobs:
       - uses: actions/setup-node@v4
         with: { node-version: 22 }
       - uses: actions/setup-python@v5
-        if: runner.os != 'macOS'
         with: { python-version: '3.12' }
-      - name: Install the published wrapper on macOS
-        if: runner.os == 'macOS'
+      - name: Install the published wrapper
+        if: runner.os != 'Windows'
         env:
           MACOS_ARCH: ${{ matrix.arch }}
-        run: bash scripts/install-release.sh
-      - name: Install the published wrapper on Linux
-        if: runner.os == 'Linux'
-        env:
           NATIVE_PROBE_ROOT: ${{ runner.temp }}/native-receiver
         run: python scripts/probe-native.py receiver
       - name: Start transfer timer
@@ -131,22 +114,11 @@ jobs:
       - uses: actions/download-artifact@v4
         with:
           name: ${{ matrix.asset }}
-          path: ${{ runner.temp }}/${{ runner.os == 'macOS' && 'bootstrap-pilot/artifact' || 'native-receiver/asset' }}
+          path: ${{ runner.temp }}/native-receiver/asset
       - name: Report transfer time
         run: node -e "console.log('Download and extraction (seconds)', (Date.now() - Number(require('node:fs').readFileSync('download-start.txt'))) / 1000)"
-      - name: Restore into two macOS homes
-        if: runner.os == 'macOS'
-        run: |
-          node scripts/verify-bootstrap.cjs
-          node - >> "$GITHUB_STEP_SUMMARY" <<'JS'
-          const report = require(process.env.PILOT_DIR + '/verify-report.json')
-          console.log('| Setup on macOS ' + process.arch + ' | Seconds |\n| --- | ---: |')
-          console.log('| Fresh dev setup | ' + report.scratchSetupSeconds + ' |')
-          report.results.forEach((r, i) => console.log('| Restore ' + (i + 1) + ' | ' + r.restoreSeconds + ' |'))
-          console.log('\nRestore times exclude npm installation, transfer, and verification probes.')
-          JS
-      - name: Restore into two Linux homes
-        if: runner.os == 'Linux'
+      - name: Restore into two fresh homes
+        if: runner.os != 'Windows'
         env:
           NATIVE_PROBE_ROOT: ${{ runner.temp }}/native-receiver
         run: python scripts/probe-bundle.py verify

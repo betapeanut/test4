@@ -4,19 +4,20 @@ import json
 import os
 from pathlib import Path
 import re
+import platform
 import runpy
 import shutil
 import subprocess
 import sys
 import tempfile
-import time
 
 base = runpy.run_path(str(Path(__file__).with_name("probe-native.py")))
 ROOT, SOURCE, ENGINE, PREFIX = (base[k] for k in ("ROOT","SOURCE","ENGINE","PREFIX"))
 WIN, env_for, run = (base[k] for k in ("WIN","env_for","run"))
 SCRIPTS=Path(__file__).resolve().parent
 ART=ROOT/"asset"
-INSTALLER=ART/("windows-home.tar.gz" if WIN else "runtime.sh")
+MAC = sys.platform == "darwin"
+INSTALLER = ART / {"darwin":"bootstrap.sh", "win32":"windows-home.tar.gz", "linux":"runtime.sh"}[sys.platform]
 
 def python_at(prefix):
     return prefix/("python.exe" if WIN else "bin/python")
@@ -30,10 +31,10 @@ def env_at(home,profile,offline=False):
     return env
 
 def sums():
-    names=["home.json.gz","home.tar.gz",INSTALLER.name,"home-image.py","restore.cjs","explicit.txt"]
+    names=["home.json.gz","home.tar.gz",INSTALLER.name,"home-image.py","restore.cjs","explicit.txt","stock.json"]
     return {n: hashlib.file_digest((ART/n).open("rb"),"sha256").hexdigest() for n in names}
 
-def build_linux_runtime(lock, env):
+def build_runtime(lock, env):
     recipe = ROOT / "recipe"
     recipe.mkdir(exist_ok=True)
     requested=json.loads(subprocess.check_output([str(python_at(PREFIX)),"-I","-B","-c","from conda.history import History;import sys,json;print(json.dumps(sorted(map(str,History(sys.prefix).get_requested_specs_map().values()))))"],env=env,text=True))
@@ -42,21 +43,22 @@ def build_linux_runtime(lock, env):
     conf=dict(name="Bootstrap",version=base["REQUESTED"],installer_type="sh",installer_filename=INSTALLER.name,
               channels=["conda-forge"],condarc={"channels":["conda-forge"]},environment_file=str(lock),
               user_requested_specs=requested,extra_files=[{"pinned":"conda-meta/pinned"}],initialize_conda=False,register_envs=False)
-    requirements=[]
-    capacities=[]
-    for record in (PREFIX/"conda-meta").glob("*.json"):
-        pkg=json.loads(record.read_bytes())
-        capacities.extend(len(os.fsencode(row["prefix_placeholder"])) for row in pkg.get("paths_data",{}).get("paths",[])
-                          if row.get("file_mode")=="binary" and row.get("prefix_placeholder"))
-        for dep in pkg.get("depends",[]):
-            if dep.startswith("__glibc"):
-                match=re.search(r">=\s*([0-9.]+)",dep)
-                if match: requirements.append(tuple(map(int,match[1].split("."))))
-    if not capacities or min(capacities)<255:
-        raise RuntimeError("These packages cannot satisfy the published Linux prefix limit")
-    if requirements and max(requirements)>(2,28):
-        raise RuntimeError("These packages require a newer glibc than the Linux bootstrap supports")
-    if requirements: conf["virtual_specs"]=["__glibc>="+".".join(map(str,max(requirements)))]
+    if not MAC:
+        requirements=[]
+        capacities=[]
+        for record in (PREFIX/"conda-meta").glob("*.json"):
+            pkg=json.loads(record.read_bytes())
+            capacities.extend(len(os.fsencode(row["prefix_placeholder"])) for row in pkg.get("paths_data",{}).get("paths",[])
+                              if row.get("file_mode")=="binary" and row.get("prefix_placeholder"))
+            for dep in pkg.get("depends",[]):
+                if dep.startswith("__glibc"):
+                    match=re.search(r">=\s*([0-9.]+)",dep)
+                    if match: requirements.append(tuple(map(int,match[1].split("."))))
+        if not capacities or min(capacities)<255:
+            raise RuntimeError("These packages cannot satisfy the published Linux prefix limit")
+        if requirements and max(requirements)>(2,28):
+            raise RuntimeError("These packages require a newer glibc than the Linux bootstrap supports")
+        if requirements: conf["virtual_specs"]=["__glibc>="+".".join(map(str,max(requirements)))]
     builder = Path(os.environ["NATIVE_BUILDER"])
     ctor, micro = builder/"bin/constructor", builder/"bin/micromamba"
     record, = (builder/"conda-meta").glob("micromamba-[0-9]*.json")
@@ -79,27 +81,44 @@ def build():
     first=raw.index("@EXPLICIT")
     rows=[r.strip() for r in raw[first+1:] if r.strip() and not r.startswith("#")]
     rows=[r.replace("#sha256:","#") for r in rows]
-    if not rows or not all(re.fullmatch(r"https://[^#\s]+#[0-9a-f]{64}",r,re.I) for r in rows):
-        raise RuntimeError("Release contains an unpinned Conda package: "+str([r for r in rows if not re.search(r"#[0-9a-f]{64}$",r)][:3]))
+    subdir = {
+        ("linux", "x86_64"): "linux-64", ("linux", "aarch64"): "linux-aarch64",
+        ("darwin", "arm64"): "osx-arm64", ("darwin", "x86_64"): "osx-64",
+        ("win32", "amd64"): "win-64",
+    }[sys.platform, platform.machine().lower()]
+    package_url = rf"https://conda\.anaconda\.org/conda-forge/(?:{subdir}|noarch)/[\w+.!-]+\.(?:conda|tar\.bz2)#[0-9a-f]{{64}}"
+    if not rows or not all(re.fullmatch(package_url,row) for row in rows):
+        raise RuntimeError(f"Expected hashed conda-forge packages for {subdir}")
     lock=ART/"explicit.txt"
     lock.write_text("@EXPLICIT\n"+"\n".join(rows)+"\n")
     print("LOCK",len(rows),"packages",flush=True)
+    stock = {"scratchSeconds":json.loads((ROOT/"baseline.json").read_bytes())["scratchSeconds"]}
+    if MAC:
+        # Compare the restore with this architecture's actual stock installation.
+        gettext = SOURCE/"bin/homebrew/opt/gettext/bin/gettext"
+        stock["gettext"] = subprocess.check_output([gettext, "--version"],env=env,text=True).splitlines()[0] if gettext.exists() else None
+        seed = json.loads((ENGINE/"system/pip_seed.json").read_bytes())
+        if hashlib.sha256((PREFIX.parent/seed["filename"]).read_bytes()).hexdigest() != seed["sha256"]:
+            raise RuntimeError("Cached pip seed differs from the published engine")
+    (ART/"stock.json").write_text(json.dumps(stock))
     if not WIN:
-        build_linux_runtime(lock,env)
-    empty=ROOT/"empty"
-    empty.mkdir(exist_ok=True)
+        build_runtime(lock,env)
     shutil.copy2(SCRIPTS/"home-image.py",ART/"home-image.py")
-    run("capture",[python_at(PREFIX),"-I","-B",ART/"home-image.py","capture",SOURCE,empty,ART,ROOT/"source-profile",ROOT/"source-profile/tmp"],env)
+    run("capture",[python_at(PREFIX),"-I","-B",ART/"home-image.py","capture",SOURCE,ART,ROOT/"source-profile",ROOT/"source-profile/tmp"],env)
     shutil.copy2(SCRIPTS/"restore.cjs",ART/"restore.cjs")
     hashes=sums()
     (ART/"digests.json").write_text(json.dumps(hashes,indent=2))
     print("ASSET",sum((ART/k).stat().st_size for k in hashes),"bytes",flush=True)
 
+def offline_node(node):
+    if MAC:
+        return ["/usr/bin/sandbox-exec","-p","(version 1)(allow default)(deny network-outbound)",node]
+    return [node]
+
 def check(home,profile):
     env=env_at(home,profile,True)
     node=os.environ.get("PROBE_NODE") or shutil.which("node")
-    env["NATIVE_CHECK_PLACE"]="1"
-    seconds=run("check-"+home.name,[node,SCRIPTS/"probe-check.cjs"],env,timeout=330)
+    seconds=run("check-"+home.name,[*offline_node(node),SCRIPTS/"probe-check.cjs","check",ART],env,timeout=330)
     for ln in (ROOT/("check-"+home.name+".log")).read_text(encoding="utf-8",errors="replace").splitlines():
         if ln.startswith(("TOOL ","NATIVE_RESTORE_OK")): print(ln,flush=True)
     return seconds
@@ -108,29 +127,21 @@ def restore(home,profile):
     if home.exists(): raise RuntimeError("Expected unused test prefix: "+str(home))
     home.mkdir(parents=True)
     env=env_at(home,profile,True)
-    if WIN: env.pop("TMPDIR",None)
     node=os.environ.get("PROBE_NODE") or shutil.which("node")
-    assert sums()==json.loads((ART/"digests.json").read_text())
+    # Exercise the same running server that owns the user's selected folder.
     if WIN:
-        # The user selects quick setup with the server already open. Keep that
-        # server alive through its dev check, including its in-memory bin state.
+        # Windows needs localhost for its live shell, even while package tools are offline.
         env=env_at(home,profile)
         env.pop("TMPDIR",None)
         env.update(CONDA_OFFLINE="true", PIP_NO_INDEX="1", HF_HUB_OFFLINE="1")
-        label="live-"+home.name
-        run(label,[node,SCRIPTS/"probe-check.cjs","live",ART],env,timeout=1080)
-        for line in (ROOT/(label+".log")).read_text(encoding="utf8",errors="replace").splitlines():
-            if line.startswith(("NATIVE_STAGE","NATIVE_RESTORE_OK","MEASURE","TOOL ","Verified all")):
-                print(line,flush=True)
-        return
-    run("prime-"+home.name,[node,SCRIPTS/"probe-check.cjs","prime"],env)
-    started=time.monotonic()
-    run("assemble-"+home.name,[node,SCRIPTS/"probe-check.cjs","restore",ART],env)
-    seconds=round(time.monotonic()-started,2)
-    verified=check(home,profile)
-    print("MEASURE",json.dumps(dict(target=str(home),restoreSeconds=seconds,verificationSeconds=verified)),flush=True)
+    label="live-"+home.name
+    run(label,[*offline_node(node),SCRIPTS/"probe-check.cjs","live",ART],env,timeout=1080)
+    for line in (ROOT/(label+".log")).read_text(encoding="utf8",errors="replace").splitlines():
+        if line.startswith(("NATIVE_STAGE","NATIVE_RESTORE_OK","MEASURE","TOOL ","Verified all")):
+            print(line,flush=True)
 
 def verify():
+    assert sums()==json.loads((ART/"digests.json").read_text())
     # Once factory and its profile are unavailable, no app can silently use the builder's interpreter.
     old=SOURCE.with_name("factory-unavailable")
     if SOURCE.exists(): SOURCE.rename(old)
