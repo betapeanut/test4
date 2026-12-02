@@ -149,7 +149,19 @@ def verify():
     for target in (target1,target2):
         profile=ROOT/"profiles"/target.name
         restore(target,profile)
-        shutil.rmtree(target)
+        if not WIN:
+            shutil.rmtree(target)
+        elif target == target1:
+            first_place=(target1/".pinokio-place").read_bytes()
+    if WIN:
+        # Both places stay on their drives after selection. The hosted VM owns
+        # the disposable directories, including Conda's read-only package files.
+        assert (target1/".pinokio-place").read_bytes()==first_place
+        assert (target2/".pinokio-place").read_bytes()!=first_place
+        first_prefix=target1/"bin/miniforge"
+        reported=subprocess.check_output([python_at(first_prefix),"-I","-c","import sys; print(sys.prefix)"],
+                                         env=env_at(target1,ROOT/"profiles"/target1.name),text=True).strip()
+        assert Path(reported).samefile(first_prefix)
 
 if __name__=="__main__":
     if sys.argv[1]=="build": build()
