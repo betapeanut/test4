@@ -1,25 +1,45 @@
 #!/usr/bin/env bash
 set -euo pipefail
-engine=$(npm view "pinokionet@$PINOKIONET_VERSION" dependencies.pinokiod)
-[[ "$engine" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ && "$PINOKIONET_VERSION" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]]
-tag="v$PINOKIONET_VERSION"
-assets=$(gh api "repos/$GH_REPO/actions/runs/$GITHUB_RUN_ID/artifacts" --jq '.artifacts')
-if ! gh release view "$tag" --json tagName >/dev/null 2>&1; then
-  gh release create "$tag" --target "$GITHUB_SHA" --title "$tag" --notes "" || gh release view "$tag" --json tagName >/dev/null
+
+tag="v${PINOKIONET_VERSION:?}"
+label="pinokiod@${ENGINE:?}"
+names=(macos-arm64-home-v2 macos-x64-home-v2 windows-x64-home-v1 linux-x64-home-v1 linux-arm64-home-v1)
+fields=author,isDraft,isPrerelease,assets
+if ! release=$(gh release view "$tag" --json "$fields"); then
+  gh release create "$tag" --draft --target "$GITHUB_SHA" --title "$tag" --notes ""
+  release=$(gh release view "$tag" --json "$fields")
 fi
-release=$(gh release view "$tag" --json isDraft,isPrerelease,assets)
-jq -e '.isDraft == false and .isPrerelease == false' <<< "$release" >/dev/null
-while read -r runner file; do
-  if jq -e --arg f "$file" 'any(.assets[]; .name == $f and .state == "uploaded" and .size > 0)' <<< "$release" >/dev/null; then continue; fi
-  artifact=$(jq -cer --arg name "native-home-$runner" 'map(select(.name == $name and .expired == false)) | select(length == 1) | .[0]' <<< "$assets")
-  id=$(jq -r .id <<< "$artifact")
-  digest=$(jq -r .digest <<< "$artifact")
-  [[ "$digest" =~ ^sha256:[0-9a-f]{64}$ ]]
-  gh api "repos/$GH_REPO/actions/artifacts/$id/zip" > "$RUNNER_TEMP/$file"
-  echo "${digest#sha256:}  $RUNNER_TEMP/$file" | sha256sum --check
-  gh release upload "$tag" "$RUNNER_TEMP/$file#pinokiod@$engine"
-done <<'TARGETS'
-ubuntu-22.04 linux-x64-home-v1.zip
-ubuntu-24.04-arm linux-arm64-home-v1.zip
-windows-2022 windows-x64-home-v1.zip
-TARGETS
+jq -e '.isPrerelease == false and (.isDraft == false or .author.login == "github-actions[bot]")' <<< "$release" >/dev/null
+
+artifacts=$(gh api "repos/$GH_REPO/actions/runs/$GITHUB_RUN_ID/artifacts?per_page=100" --jq '.artifacts')
+cd "$(mktemp -d "$RUNNER_TEMP/publish.XXXXXX")"
+for name in "${names[@]}"; do
+  file="$name.zip"
+  asset=$(jq -c --arg file "$file" '.assets[] | select(.name == $file)' <<< "$release")
+  if [[ -n "$asset" ]] && jq -e '.state == "uploaded" and .size > 0' <<< "$asset" >/dev/null; then
+    if ! jq -e --arg label "$label" '.label == $label and (.digest // "" | test("^sha256:[0-9a-f]{64}$"))' <<< "$asset" >/dev/null; then
+      echo "$tag/$file has incompatible release metadata" >&2
+      exit 1
+    fi
+    continue
+  fi
+  artifact=$(jq -ce --arg name "$name" 'map(select(.name == $name and .expired == false)) | select(length == 1) | .[0]' <<< "$artifacts")
+  id=$(jq -er '.id | numbers' <<< "$artifact")
+  digest=$(jq -er '.digest | select(test("^sha256:[0-9a-f]{64}$"))' <<< "$artifact")
+  gh api "repos/$GH_REPO/actions/artifacts/$id/zip" > "$file"
+  echo "${digest#sha256:}  $file" | sha256sum --check
+done
+
+# Only incomplete uploads may be replaced. Verify every new ZIP before uploading any.
+for name in "${names[@]}"; do
+  file="$name.zip"
+  [[ -f "$file" ]] || continue
+  if jq -e --arg file "$file" 'any(.assets[]; .name == $file)' <<< "$release" >/dev/null; then
+    gh release upload "$tag" "$file#$label" --clobber
+  else
+    gh release upload "$tag" "$file#$label"
+  fi
+done
+if jq -e '.isDraft' <<< "$release" >/dev/null; then
+  gh release edit "$tag" --draft=false
+fi
