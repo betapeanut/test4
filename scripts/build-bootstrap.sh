@@ -9,7 +9,7 @@ profile="$PILOT_DIR/source-profile"
 recipe="$PILOT_DIR/recipe"
 prefix="$source_home/bin/miniforge"
 mkdir -p "$artifact"
-mkdir "$source_home" "$profile" "$recipe" "$profile/brew-tmp"
+mkdir "$source_home" "$profile" "$recipe" "$profile/brew-tmp" "$PILOT_DIR/source-tmp"
 
 # Keep the runner's Pinokio settings, credentials and Conda environment out of setup.
 # The same check used by the Brew module avoids opening a GUI installer in CI.
@@ -21,7 +21,7 @@ detectCommandLineTools().then(status => {
 JS
 start=$SECONDS
 env -i HOME="$profile" PATH="$PATH" SHELL=/bin/bash USER="$(id -un)" LANG=en_US.UTF-8 \
-  TMPDIR="${TMPDIR:-/tmp}" HOMEBREW_TEMP="$profile/brew-tmp" CI=true PINOKIO_HOME="$source_home" PINOKIO_SETUP_MODE=dev \
+  NODE_DISABLE_COMPILE_CACHE=1 HOMEBREW_NO_BOOTSNAP=1 TMPDIR="$PILOT_DIR/source-tmp" HOMEBREW_TEMP="$profile/brew-tmp" CI=true PINOKIO_HOME="$source_home" PINOKIO_SETUP_MODE=dev \
   node "$PINOKIOD_ROOT/script/install-mode.js" > "$PILOT_DIR/scratch-install.log" 2>&1 || {
     tail -n 100 "$PILOT_DIR/scratch-install.log" >&2
     exit 1
@@ -55,7 +55,7 @@ seed = json.loads((Path(os.environ['PINOKIOD_ROOT']) / 'system/pip_seed.json').r
 wheel = prefix.parent / seed['filename']
 if hashlib.sha256(wheel.read_bytes()).hexdigest() != seed['sha256']:
     sys.exit('The cached pip seed does not match the published engine.')
-shutil.copyfile(wheel, artifact / wheel.name)
+
 shutil.copyfile(prefix / 'conda-meta/pinned', recipe / 'pinned')
 
 # The explicit file fixes the payload. Conda history preserves the real top-level
@@ -85,4 +85,12 @@ config = {
 PY
 
 HOME="$profile" CONDA_EXE="$prefix/bin/conda" "$CONSTRUCTOR_EXE" --conda-exe "$extractor" --output-dir "$artifact" "$recipe"
-(cd "$artifact" && shasum -a 256 bootstrap.sh explicit.txt scratch-seconds.txt *.whl > SHA256SUMS)
+# Link the same pinned package archives at the capture prefix in a separate tree.
+# The inventory keeps every difference, including files modified under Miniforge.
+calibration="$PILOT_DIR/calibration"
+mkdir -p "$calibration/bin"
+HOME="$profile" CONDA_OFFLINE=true MAMBA_RELOCATE_PREFIX="$prefix" \
+  /bin/bash "$artifact/bootstrap.sh" -b -p "$calibration/bin/miniforge" > "$PILOT_DIR/calibrate.log"
+"$prefix/bin/python" -I -B scripts/home-image.py capture "$source_home" "$calibration" "$artifact" "$profile" "$PILOT_DIR/source-tmp"
+cp scripts/home-image.py scripts/restore.cjs "$artifact/"
+(cd "$artifact" && shasum -a 256 bootstrap.sh explicit.txt scratch-seconds.txt home.json.gz home.tar.gz home-image.py restore.cjs > SHA256SUMS)

@@ -4,13 +4,11 @@ const assert = require('node:assert/strict')
 const fs = require('node:fs')
 const os = require('node:os')
 const path = require('node:path')
-const { createHash } = require('node:crypto')
 const { execFileSync } = require('node:child_process')
 const { performance } = require('node:perf_hooks')
 
 const pkg = path.resolve(process.env.PINOKIOD_ROOT || 'node_modules/pinokiod')
 const load = file => require(path.join(pkg, file))
-const hostModules = new Set(['brew', 'cli', 'py', 'bluefairy'])
 const elapsed = start => Math.round((performance.now() - start) / 10) / 100
 
 function run(command, args, options = {}) {
@@ -39,56 +37,42 @@ async function restoreAndCheck() {
   const selectedHome = process.env.PINOKIO_HOME
   const prefix = path.join(selectedHome, 'bin/miniforge')
   const artifact = path.join(process.env.PILOT_DIR, 'artifact')
-  const installer = path.join(artifact, 'bootstrap.sh')
   const lock = records(fs.readFileSync(path.join(artifact, 'explicit.txt'), 'utf8'))
   const { PIP_WHEEL } = load('kernel/bin/conda-pins')
-  const sourceWheel = path.join(artifact, PIP_WHEEL.filename)
-  const wheel = path.join(selectedHome, 'bin', PIP_WHEEL.filename)
-  assert.equal(createHash('sha256').update(fs.readFileSync(sourceWheel)).digest('hex'), PIP_WHEEL.sha256, 'Wrong pip seed')
-  assert(!fs.existsSync(selectedHome), 'Destination already exists')
-  fs.mkdirSync(path.dirname(wheel), { recursive: true })
-
+  assert(!fs.existsSync(selectedHome))
+  fs.mkdirSync(selectedHome, { recursive: true })
   const start = performance.now()
-  run('/bin/bash', [installer, '-b', '-p', prefix])
-  fs.copyFileSync(sourceWheel, wheel, fs.constants.COPYFILE_EXCL)
+  const { restore } = require(path.join(artifact, 'restore.cjs'))
+  // Verify the complete staged filesystem before any normal kernel startup can
+  // rewrite condarc, regenerate a launcher or mask missing files.
+  await restore({ home: selectedHome, engine: pkg, progress: msg => process.stdout.write(msg), verify: async () => {} })
+  const restoreSeconds = elapsed(start)
   const python = path.join(prefix, 'bin/python')
-  run(python, ['-I', '-m', 'pip', '--isolated', 'install', '--no-index', '--no-deps', wheel])
-
-  // Only invoke the published local finalizers. Calling Conda.install here could
-  // fetch Miniforge again or solve online and hide a broken restore.
-  const kernel = {
-    homedir: selectedHome, platform: process.platform, arch: process.arch,
-    path: (...parts) => path.resolve(selectedHome, ...parts),
-    exists: async target => fs.existsSync(path.resolve(selectedHome, target)),
-    loader: new (load('kernel/loader'))()
-  }
-  const bin = kernel.bin = new (load('kernel/bin'))(kernel)
-  bin.installed = {}
-  bin.mod = {}
-  const preset = bin.preset('dev')
-  for (const { name } of preset.requirements) {
-    const mod = new (load('kernel/bin/' + name))()
-    mod.kernel = kernel
-    bin.mod[name] = mod
-  }
-  bin.download = () => { throw new Error('Unexpected download during Conda finalization') }
-  const conda = bin.mod.conda
-  await conda.init()
-  await conda.preparePipSeed(() => {})
-  const installSeconds = elapsed(start)
-  assert.equal(await conda.check(), true, 'Pinokio managed Conda/pip/seed checks failed')
   assert.equal(fs.realpathSync(path.join(selectedHome, 'bin/miniconda')), prefix)
-  assert.equal(fs.readFileSync(path.join(prefix, 'conda-meta/pinned'), 'utf8'), conda.pinnedPackages())
   const config = fs.readFileSync(path.join(selectedHome, 'condarc'), 'utf8')
   for (const dir of ['envs', 'pkgs']) assert(config.includes(path.join(prefix, dir)), 'Wrong path in condarc')
   assert.deepEqual(currentLock(prefix), lock, 'Restored Conda artifacts differ from release input')
-  await bin.refreshInstalled()
-  const { requirements, error, requirements_pending } = await bin.check({ bin: preset })
-  assert(!error && !requirements_pending, error || 'Preset check is pending')
-  for (const { name, installed } of requirements) {
-    if (!hostModules.has(name)) assert(installed, 'Unsatisfied bundled requirement: ' + name)
-  }
-
+  const Bin = load('kernel/bin')
+  const Conda = load('kernel/bin/conda')
+  let repair = false
+  const unexpected = () => { repair = true; throw new Error('Installer invoked while validating a restored home') }
+  Bin.prototype.install = Bin.prototype.tryInstall = Bin.prototype.download = unexpected
+  Conda.prototype.install = Conda.prototype.preparePipSeed = unexpected
+  const Kernel = load('kernel')
+  const kernel = new Kernel({ store: {} })
+  await kernel.init({})
+  await kernel.sysReady
+  assert.equal(kernel.homedir, selectedHome)
+  await kernel.bin.refreshInstalled()
+  const check = await kernel.bin.check({ bin: kernel.bin.preset('dev') })
+  assert(!check.error && !check.requirements_pending && !check.install_required, JSON.stringify(check))
+  for (const r of check.requirements) if (r.relevant) assert(r.installed, r.name)
+  assert(!repair)
+  assert.equal(fs.readFileSync(path.join(prefix, 'conda-meta/pinned'), 'utf8'), kernel.bin.mod.conda.pinnedPackages())
+  output(path.join(selectedHome, 'bin/homebrew/opt/gettext/bin/gettext'), ['--version'])
+  output(path.join(selectedHome, 'bin/py/env/bin/python'), ['-I', '-c', 'import fastapi,uvicorn,importlib_metadata'])
+  output(path.join(selectedHome, 'bin/npm/bin/pterm'), ['--help'])
+  output(path.join(selectedHome, 'bin/npm/bin/bluefairy'), ['--version'])
   // The executable and certificate checks detect a runner's Conda on PATH and
   // stale absolute prefixes even when the archived package records look right.
   assert.equal(output(python, ['-I', '-c', 'import os,sys,ssl,sqlite3; assert ssl.create_default_context().get_ca_certs(); print(os.path.realpath(sys.prefix))']), prefix)
@@ -102,36 +86,20 @@ async function restoreAndCheck() {
     'import json, os, sys, pip; print(json.dumps([os.path.realpath(sys.base_prefix), os.path.realpath(sys.prefix), pip.__version__]))']))
   assert.deepEqual(venvInfo, [prefix, venv, PIP_WHEEL.version], 'Wrong venv base, prefix, or pip seed')
   const result = {
-    home: selectedHome, condaPackages: lock.length, condaRestoreSeconds: installSeconds,
-    verificationSeconds: Math.round((elapsed(start) - installSeconds) * 100) / 100,
-    presetRequirements: Object.fromEntries(requirements.map(r => [r.name, Boolean(r.installed)]))
+    home: selectedHome, condaPackages: lock.length, restoreSeconds,
+    presetRequirements: check.requirements.filter(r => r.relevant).map(r => r.name)
   }
-  console.log('Restored and verified', JSON.stringify(result))
   fs.writeFileSync(process.env.PILOT_RESULT, JSON.stringify(result, null, 2))
-}
-
-async function completePreset() {
-  const prefix = path.join(process.env.PINOKIO_HOME, 'bin/miniforge')
-  const actual = await load('kernel/bin/xcode-tools').detectCommandLineTools()
-  assert(actual.valid, 'Full dev verification requires Xcode command line tools: ' + actual.reason)
-  const Bin = load('kernel/bin')
-  const tryInstall = Bin.prototype.tryInstall
-  Bin.prototype.tryInstall = function (id, r, ...args) {
-    assert.equal(this.kernel.homedir, process.env.PINOKIO_HOME, 'Unexpected Pinokio home')
-    assert(hostModules.has(r.name) && !r.type, 'Unexpected attempt to reinstall bundled module ' + r.name)
-    return tryInstall.call(this, id, r, ...args)
-  }
-  assert.equal(output(path.join(prefix, 'bin/conda'), ['info', '--base']), prefix)
-  require(path.join(pkg, 'script/install-mode.js'))
+  console.log('Restored and verified', JSON.stringify(result))
+  process.exit(0)
 }
 
 function verify() {
   const pilot = fs.realpathSync(process.env.PILOT_DIR)
   const artifact = path.join(pilot, 'artifact')
-  const { PIP_WHEEL } = load('kernel/bin/conda-pins')
   const files = fs.readFileSync(path.join(artifact, 'SHA256SUMS'), 'utf8').trim().split(/\r?\n/)
     .map(line => /^([0-9a-f]{64}) +([^/]+)$/.exec(line)?.[2])
-  assert.deepEqual(files.sort(), ['bootstrap.sh', 'explicit.txt', 'scratch-seconds.txt', PIP_WHEEL.filename].sort(), 'Unexpected checksum manifest')
+  assert.deepEqual(files.sort(), ['bootstrap.sh', 'explicit.txt', 'scratch-seconds.txt', 'home.json.gz', 'home.tar.gz', 'home-image.py', 'restore.cjs'].sort(), 'Unexpected checksum manifest')
   run('/usr/bin/shasum', ['-a', '256', '-c', 'SHA256SUMS'], { cwd: artifact })
   const scratchSeconds = Number(fs.readFileSync(path.join(artifact, 'scratch-seconds.txt'), 'utf8').trim())
   assert(Number.isFinite(scratchSeconds) && scratchSeconds > 0, 'Invalid scratch setup duration')
@@ -160,20 +128,9 @@ function verify() {
     }
     // Native subprocesses launched by shebang (e.g. pnpm) use this home's Node.
     const offline = { ...env, PATH: path.join(prefix, 'bin') + path.delimiter + env.PATH, PIP_NO_INDEX: '1', HF_HUB_OFFLINE: '1' }
-    run(process.execPath, [__filename, 'restore'], { cwd: trial, env: offline })
+    run('/usr/bin/sandbox-exec', ['-p', '(version 1)(allow default)(deny network-outbound)',
+      process.execPath, __filename, 'restore'], { cwd: trial, env: offline })
     const result = JSON.parse(fs.readFileSync(report, 'utf8'))
-    if (index === 0) {
-      const history = path.join(prefix, 'conda-meta/history')
-      const before = fs.readFileSync(history)
-      const start = performance.now()
-      run(process.execPath, [__filename, 'finish'], { cwd: trial, env })
-      result.remainingDevSetupSeconds = elapsed(start)
-      run(path.join(selectedHome, 'bin/homebrew/opt/gettext/bin/gettext'), ['--version'], { env })
-      assert(before.equals(fs.readFileSync(history)), 'Conda history changed during dev completion')
-      run(process.execPath, [__filename, 'check-lock'], { cwd: trial, env: offline })
-      result.localFullSetupSeconds = Math.round((result.condaRestoreSeconds + result.remainingDevSetupSeconds) * 100) / 100
-      result.fullDevReady = true
-    }
     results.push(result)
     // Make the first prefix inaccessible when verifying the second and avoid
     // retaining two complete toolchains on the hosted runner. Keep failed trials.
@@ -197,12 +154,6 @@ async function main() {
     assert.equal(os.homedir(), path.join(trial, 'profile'), 'Isolated test profile required')
   }
   if (process.argv[2] === 'restore') return restoreAndCheck()
-  if (process.argv[2] === 'finish') return completePreset()
-  if (process.argv[2] === 'check-lock') {
-    const lock = records(fs.readFileSync(path.join(process.env.PILOT_DIR, 'artifact/explicit.txt'), 'utf8'))
-    assert.deepEqual(currentLock(path.join(process.env.PINOKIO_HOME, 'bin/miniforge')), lock)
-    return
-  }
   assert.equal(process.argv.length, 2, 'Unexpected verifier arguments')
   verify()
 }

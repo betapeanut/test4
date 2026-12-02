@@ -5,6 +5,8 @@ on:
   push:
     branches: [main]
     paths:
+      - scripts/**
+      - .github/workflows/build-macos.yml
       - package.json
       - .github/workflows/bootstrap-macos.yml
   schedule:
@@ -31,7 +33,7 @@ jobs:
         run: |
           ready=$(gh api --paginate "repos/$GITHUB_REPOSITORY/releases?per_page=100" --jq '
             .[] | select(.draft == false)
-            | select(any(.assets[]; .name == "macos-arm64-bootstrap.zip" and .state == "uploaded" and .size > 0))
+            | select(any(.assets[]; .name == "macos-arm64-home.zip" and .state == "uploaded" and .size > 0))
             | .tag_name')
           versions=$(npm view pinokionet versions --json)
           pending=$(jq -c --arg ready "$ready" '

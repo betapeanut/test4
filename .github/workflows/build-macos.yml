@@ -45,7 +45,7 @@ jobs:
       - uses: actions/upload-artifact@v4
         id: bundle
         with:
-          name: macos-arm64-bootstrap-${{ inputs.version }}
+          name: macos-arm64-home-${{ inputs.version }}
           path: ${{ runner.temp }}/bootstrap-pilot/artifact
           compression-level: 0
           if-no-files-found: error
@@ -66,7 +66,7 @@ jobs:
         run: bash scripts/install-release.sh
       - uses: actions/download-artifact@v4
         with:
-          name: macos-arm64-bootstrap-${{ inputs.version }}
+          name: macos-arm64-home-${{ inputs.version }}
           path: ${{ runner.temp }}/bootstrap-pilot/artifact
       - name: Restore into two fresh homes
         run: node scripts/verify-bootstrap.cjs
@@ -80,10 +80,8 @@ jobs:
           console.log('| Setup on Apple Silicon | Seconds |\n| --- | ---: |')
           for (const [label, seconds] of [
             ['Fresh dev setup', scratch],
-            ['First home, Conda restore', first.condaRestoreSeconds],
-            ['First home, remaining dev setup', first.remainingDevSetupSeconds],
-            ['First home, total using downloaded installer', first.localFullSetupSeconds],
-            ['Second home, Conda restore', second.condaRestoreSeconds]
+            ['First complete home restore', first.restoreSeconds],
+            ['Second complete home restore', second.restoreSeconds]
           ]) console.log(`| ${label} | ${seconds} |`)
           console.log('\nTimes exclude npm installation, artifact transfer, and verification probes.')
           JS
@@ -103,7 +101,7 @@ jobs:
           ARTIFACT_DIGEST: ${{ needs.build.outputs.digest }}
         run: |
           tag="v$PINOKIONET_VERSION"
-          asset=macos-arm64-bootstrap.zip
+          asset=macos-arm64-home.zip
           gh api "repos/$GH_REPO/actions/artifacts/$ARTIFACT_ID/zip" > "$asset"
           echo "${ARTIFACT_DIGEST#sha256:}  $asset" | sha256sum --check
 
