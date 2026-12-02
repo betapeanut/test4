@@ -33,13 +33,15 @@ foreach ($folder in @($work,$other)) {
     if ($LASTEXITCODE) { throw "Could not grant the test account access to its own home" }
 }
 $exe = "$env:SystemRoot\System32\WindowsPowerShell\v1.0\powershell.exe"
-$proc = Start-Process $exe -PassThru -Credential $login -WorkingDirectory $work -ArgumentList '-NoProfile','-NonInteractive','-File',"$work\receive.ps1" -RedirectStandardOutput "$work\out.log" -RedirectStandardError "$work\err.log"
+$proc = Start-Process $exe -PassThru -LoadUserProfile -Credential $login -WorkingDirectory $work -ArgumentList '-NoProfile','-NonInteractive','-File',"$work\receive.ps1" -RedirectStandardOutput "$work\out.log" -RedirectStandardError "$work\err.log"
 while (-not $proc.WaitForExit(30000)) {
     Get-Content "$work\out.log" -Tail 2
+    $latest = Get-ChildItem "$work\live-*.log" | Sort-Object LastWriteTime | Select-Object -Last 1
+    if ($latest) { Select-String -Path $latest.FullName -Pattern 'NATIVE_STAGE|Verified all' | Select-Object -Last 2 | ForEach-Object { $_.Line } }
 }
 $proc.Refresh()
 Get-Content "$work\out.log" -Tail 90
 Get-Content "$work\err.log" -Tail 35
-if (!(Test-Path "$work\verified.txt") -or $proc.ExitCode -ne 0 -and $null -ne $proc.ExitCode) {
-    throw "Standard-account receiver failed to verify both folders"
-}
+if (!(Test-Path "$work\verified.txt")) { throw 'The standard-account process did not complete both restores' }
+$receipts = @(Select-String -Path "$work\out.log" -Pattern '^NATIVE_RESTORE_OK ')
+if ($receipts.Count -ne 2) { throw "Expected two successful native restores; saw $($receipts.Count)" }

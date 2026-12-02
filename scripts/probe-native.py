@@ -18,7 +18,7 @@ PREFIX = SOURCE / "bin" / "miniforge"
 def env_for(home, profile, offline=False):
     keys = ("PATH", "SystemRoot", "SystemDrive", "ComSpec", "WINDIR", "PATHEXT", "ProgramFiles",
             "ProgramFiles(x86)", "ProgramW6432", "ProgramData", "NUMBER_OF_PROCESSORS", "PROCESSOR_ARCHITECTURE",
-            "USER", "USERNAME", "LOGNAME", "LANG", "LC_ALL", "SHELL", "HTTP_PROXY", "HTTPS_PROXY", "NO_PROXY")
+            "USER", "USERNAME", "USERDOMAIN", "COMPUTERNAME", "PUBLIC", "ALLUSERSPROFILE", "PSModulePath", "OS", "LOGNAME", "LANG", "LC_ALL", "SHELL", "HTTP_PROXY", "HTTPS_PROXY", "NO_PROXY")
     env = {k: os.environ[k] for k in keys if k in os.environ}
     tmp = profile / "tmp"
     app = profile / "AppData" / "Roaming"
@@ -43,9 +43,15 @@ def run(label, cmd, env, timeout=1800, cwd=None):
     log = ROOT / (label + ".log")
     print("START", label, flush=True)
     start = time.monotonic()
-    with log.open("wb") as f:
-        p = subprocess.run(list(map(str, cmd)), cwd=cwd or ROOT, env=env,
-                           stdout=f, stderr=subprocess.STDOUT, timeout=timeout)
+    try:
+        with log.open("wb") as f:
+            p = subprocess.run(list(map(str, cmd)), cwd=cwd or ROOT, env=env,
+                               stdout=f, stderr=subprocess.STDOUT, timeout=timeout)
+    except subprocess.TimeoutExpired:
+        print("TIMEOUT", label, timeout, flush=True)
+        for line in log.read_text(encoding="utf-8", errors="replace").splitlines()[-45:]:
+            print(line[-650:])
+        raise
     seconds = round(time.monotonic()-start, 2)
     print("FINISH", label, p.returncode, seconds, flush=True)
     if p.returncode:

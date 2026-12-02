@@ -110,9 +110,21 @@ def restore(home,profile):
     env=env_at(home,profile,True)
     if WIN: env.pop("TMPDIR",None)
     node=os.environ.get("PROBE_NODE") or shutil.which("node")
+    assert sums()==json.loads((ART/"digests.json").read_text())
+    if WIN:
+        # The user selects quick setup with the server already open. Keep that
+        # server alive through its dev check, including its in-memory bin state.
+        env=env_at(home,profile)
+        env.pop("TMPDIR",None)
+        env.update(CONDA_OFFLINE="true", PIP_NO_INDEX="1", HF_HUB_OFFLINE="1")
+        label="live-"+home.name
+        run(label,[node,SCRIPTS/"probe-check.cjs","live",ART],env,timeout=1080)
+        for line in (ROOT/(label+".log")).read_text(encoding="utf8",errors="replace").splitlines():
+            if line.startswith(("NATIVE_STAGE","NATIVE_RESTORE_OK","MEASURE","TOOL ","Verified all")):
+                print(line,flush=True)
+        return
     run("prime-"+home.name,[node,SCRIPTS/"probe-check.cjs","prime"],env)
     started=time.monotonic()
-    assert sums()==json.loads((ART/"digests.json").read_text())
     run("assemble-"+home.name,[node,SCRIPTS/"probe-check.cjs","restore",ART],env)
     seconds=round(time.monotonic()-started,2)
     verified=check(home,profile)
