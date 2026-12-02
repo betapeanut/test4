@@ -29,10 +29,17 @@ jobs:
       - name: Identify the producing CI run and start transfer timer
         id: source
         shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+          ASSET: native-home-${{ matrix.source }}
         run: |
           run=${GITHUB_REF_NAME#verification/receive-}
           [[ "$run" =~ ^[0-9]+$ ]]
           echo "run=$run" >> "$GITHUB_OUTPUT"
+          for attempt in {1..70}; do
+            gh api "repos/$GITHUB_REPOSITORY/actions/runs/$run/artifacts" | jq -e --arg name "$ASSET" 'any(.artifacts[]; .name == $name and .expired == false)' >/dev/null && break
+            sleep 15
+          done
           python -c "import time; open('download-start.txt','w').write(str(time.time()))"
       - uses: actions/download-artifact@v4
         with:
