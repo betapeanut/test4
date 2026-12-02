@@ -48,3 +48,38 @@ jobs:
           if ($LASTEXITCODE) { throw 'uvicorn launch failed' }
           & "$env:TRIAL_HOME/bin/py/env/Scripts/pip.exe" --version
           if ($LASTEXITCODE) { throw 'pip launch failed' }
+  standard:
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [windows-2022, windows-2025]
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 35
+    steps:
+      - uses: actions/checkout@v4
+        with: {persist-credentials: false}
+      - uses: actions/setup-node@v4
+        with: {node-version: 22}
+      - uses: actions/setup-python@v5
+        with: {python-version: '3.12'}
+      - uses: actions/download-artifact@v4
+        with:
+          name: native-home-windows-2022
+          path: ${{ runner.temp }}/native-receiver/asset
+          run-id: 46793610959
+          github-token: ${{ github.token }}
+      - name: Retest both drives with the corrected restore helper
+        shell: pwsh
+        run: |
+          $asset = Join-Path $env:RUNNER_TEMP 'native-receiver/asset'
+          $digests = Get-Content "$asset/digests.json" | ConvertFrom-Json -AsHashtable
+          foreach ($name in $digests.Keys) {
+            if ((Get-FileHash "$asset/$name").Hash -ne $digests[$name]) { throw "Original hash differs for $name" }
+          }
+          foreach ($name in @('home-image.py','restore.cjs')) {
+            Copy-Item -Force "scripts/$name" $asset
+            $digests[$name] = (Get-FileHash "$asset/$name").Hash.ToLowerInvariant()
+          }
+          $digests | ConvertTo-Json | Set-Content "$asset/digests.json" -Encoding utf8NoBOM
+          powershell -NoProfile -File scripts/standard-receiver.ps1
+          if ($LASTEXITCODE) { throw 'Standard-account verification failed' }
