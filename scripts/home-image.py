@@ -504,8 +504,11 @@ def assemble(stage, final, artifact):
             remove(p)
             target = replace(entry['to'], path_forms(mapping) if WIN else mapping)
             if entry['type'] == 'junction':
-                import _winapi
-                _winapi.CreateJunction(os.path.normpath(target.removeprefix(chr(92)*2+'?'+chr(92))), str(p))
+                # Pinokio makes this link with Node. Its final target becomes
+                # visible only at commit time, after the staged bin is renamed.
+                node = stage / PREFIX / 'node.exe'
+                create = "require('node:fs').symlinkSync(process.argv[1], process.argv[2], 'junction')"
+                subprocess.run([node, '-e', create, '--', target, str(p)], check=True)
             else:
                 p.symlink_to(target, target_is_directory=entry.get('directory', False))
         elif entry['type'] == 'hardlink':
