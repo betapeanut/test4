@@ -99,7 +99,7 @@ def restore(home,profile):
     run("prime-"+home.name,[node,SCRIPTS/"probe-check.cjs","prime"],env)
     started=time.monotonic()
     assert sums()==json.loads((ART/"digests.json").read_text())
-    run("assemble-"+home.name,[node,SCRIPTS/"probe-check.cjs","restore"],env)
+    run("assemble-"+home.name,[node,SCRIPTS/"probe-check.cjs","restore",ART],env)
     seconds=round(time.monotonic()-started,2)
     verified=check(home,profile)
     print("MEASURE",json.dumps(dict(target=str(home),restoreSeconds=seconds,verificationSeconds=verified)),flush=True)

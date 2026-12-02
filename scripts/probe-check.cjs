@@ -35,7 +35,7 @@ async function main() {
   Bin.prototype.install=Bin.prototype.download=Bin.prototype.tryInstall=no
   Conda.prototype.install=Conda.prototype.preparePipSeed=no
   if (process.argv[2] === 'restore') {
-    const restore = require(path.join(process.env.NATIVE_PROBE_ROOT, 'asset', 'restore.cjs')).restore
+    const restore = require(path.join(process.argv[3], 'restore.cjs')).restore
     await restore({home, engine, progress: msg => process.stdout.write(msg), verify: async () => {}})
     return
   }
