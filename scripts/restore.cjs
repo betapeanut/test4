@@ -58,7 +58,7 @@ async function restore({ home, engine, verify, beforeCommit = () => {}, progress
     progress('Restoring the managed runtime…\n')
     await run('/bin/bash', [path.join(artifact, 'bootstrap.sh'), '-b', '-p', path.join(stage, 'bin/miniforge')], env, progress)
     await run(path.join(stage, 'bin/miniforge/bin/python'), ['-I', '-B', path.join(artifact, 'home-image.py'),
-      'assemble', stage, target, artifact, work], env, progress)
+      'assemble', stage, target, artifact], env, progress)
     await beforeCommit()
     const bin = path.join(target, 'bin')
     const oldBin = await stat(bin)

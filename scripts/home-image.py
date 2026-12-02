@@ -1,4 +1,6 @@
 """Build and restore a complete macOS Pinokio home relative to its selected location."""
+import base64
+import ctypes
 import gzip
 import hashlib
 import io
@@ -11,7 +13,7 @@ import stat
 import subprocess
 import sys
 import tarfile
-import tempfile
+import struct
 import types
 from pathlib import Path
 
@@ -20,6 +22,37 @@ MANIFEST = 'home.json.gz'
 OVERLAY = 'home.tar.gz'
 MACH = (b'\xcf\xfa\xed\xfe', b'\xca\xfe\xba\xbe')
 KINDS = {stat.S_IFREG: 'file', stat.S_IFDIR: 'dir', stat.S_IFLNK: 'link'}
+
+
+# Darwin exposes extended attributes through these libc calls, including on links.
+libc = ctypes.CDLL(None, use_errno=True)
+NOFOLLOW = 1
+
+
+def attributes(file):
+    path = os.fsencode(file)
+    size = libc.listxattr(path, None, 0, NOFOLLOW)
+    if size < 0:
+        raise OSError(ctypes.get_errno(), str(file))
+    buf = ctypes.create_string_buffer(size)
+    if libc.listxattr(path, buf, size, NOFOLLOW) != size:
+        raise OSError(f'Could not read attributes: {file}')
+    result = {}
+    signed = False
+    for key in filter(None, buf.raw.split(b'\0')):
+        if key == b'com.apple.provenance':
+            continue  # Assigned by macOS on the receiving machine.
+        if key.startswith(b'com.apple.cs.'):
+            signed = True  # The signed bytes can change when a prefix is linked.
+            continue
+        length = libc.getxattr(path, key, None, 0, 0, NOFOLLOW)
+        if length < 0:
+            raise OSError(ctypes.get_errno(), str(file))
+        value = ctypes.create_string_buffer(length)
+        if libc.getxattr(path, key, value, length, 0, NOFOLLOW) != length:
+            raise OSError(f'Could not read {key!r}: {file}')
+        result[os.fsdecode(key)] = base64.b64encode(value.raw).decode('ascii')
+    return result, signed
 
 
 def digest(data):
@@ -99,15 +132,34 @@ def native_fingerprint(file, data, home):
     # its padding, leaving the rest of the file byte-for-byte comparable to seed.
     if data[:4] in MACH:
         subprocess.run(['/usr/bin/codesign', '--verify', file], check=True, stderr=subprocess.PIPE)
-        with tempfile.TemporaryDirectory() as scratch:
-            unsigned = Path(scratch, 'binary')
-            unsigned.write_bytes(data)
-            # Both linkers produce valid signatures. Re-sign a temporary copy with
-            # the same identifier to normalize __LINKEDIT's page-aligned reservation.
-            for args in (['--remove-signature'], ['-s', '-', '-i', 'pinokio.bootstrap', '--timestamp=none'],
-                         ['--remove-signature']):
-                subprocess.run(['/usr/bin/codesign', *args, unsigned], check=True, stderr=subprocess.PIPE)
-            data = unsigned.read_bytes()
+        # Hash the Mach-O bytes directly. Apple's signing tools on different
+        # macOS releases generate different headers when stripping signatures.
+        # Only the signature blob and its __LINKEDIT reservation are variable.
+        if data[:4] != b'\xcf\xfa\xed\xfe':
+            raise ValueError(f'Unsupported native Mach-O format in {file}')
+        commands, = struct.unpack_from('<I', data, 16)
+        offset = 32
+        signature = segment = None
+        for _ in range(commands):
+            command, size = struct.unpack_from('<II', data, offset)
+            if size < 8 or offset + size > len(data):
+                raise ValueError(f'Invalid Mach-O load command in {file}')
+            if command == 0x1d:  # LC_CODE_SIGNATURE
+                signature = offset
+            elif command == 0x19 and data[offset+8:offset+24].rstrip(b'\0') == b'__LINKEDIT':
+                segment = offset
+            offset += size
+        if signature is None or segment is None:
+            raise ValueError(f'Missing signature or __LINKEDIT in {file}')
+        end, signed_bytes = struct.unpack_from('<II', data, signature + 8)
+        fileoff, = struct.unpack_from('<Q', data, segment + 40)
+        if not fileoff <= end <= len(data) or end + signed_bytes > len(data) or any(data[end+signed_bytes:]):
+            raise ValueError(f'Invalid signature range in {file}')
+        unsigned = bytearray(data[:end])
+        struct.pack_into('<II', unsigned, signature + 8, 0, 0)
+        struct.pack_into('<Q', unsigned, segment + 32, end - fileoff)
+        struct.pack_into('<Q', unsigned, segment + 48, end - fileoff)
+        data = bytes(unsigned)
     prefix = os.fsencode(home)
     def normalize(match):
         raw = match[0].rstrip(b'\0').replace(prefix, b'@')
@@ -136,6 +188,12 @@ def capture(home, calibration, artifact, roots):
             kind = KINDS[stat.S_IFMT(st.st_mode)]
             entry = records[name] = {'type': kind, 'mode': stat.S_IMODE(st.st_mode),
                                      'mtime': st.st_mtime_ns}
+            attrs, signed = attributes(p)
+            if attrs:
+                if any(root in base64.b64decode(v) for v in attrs.values() for root in byte_roots):
+                    raise ValueError(f'Build path in extended attribute: {name}')
+                entry['attributes'] = attrs
+            if signed: entry['signed'] = True
             if kind == 'link':
                 entry['to'] = os.readlink(p)
             if kind != 'file':
@@ -200,66 +258,76 @@ def manifest_at(artifact):
         return json.load(src)
 
 
-def assemble(stage, final, artifact, work):
+def assemble(stage, final, artifact):
     manifest = manifest_at(artifact)
     if manifest['format'] != 1 or manifest['platform'] != 'darwin-arm64':
         raise ValueError('Unsupported home image')
+    engine = Path(os.environ['PINOKIOD_ROOT'])
+    if json.loads((engine / 'package.json').read_bytes())['version'] != manifest['engine']:
+        raise ValueError('This home was built for a different pinokiod version')
     dest = {'home': str(final), 'profile': str(Path.home()), 'engine': os.environ['PINOKIOD_ROOT'],
             'temp': os.environ.get('TMPDIR', '/tmp').rstrip('/')}
     mapping = {old: dest[key] for key, old in manifest['roots'].items()}
     stale = [os.fsencode(p) for p, new in mapping.items() if p != new and not any(p in v for v in dest.values())]
     records = manifest['entries']
-    blobs = work / 'blobs'
-    blobs.mkdir()
-    with tarfile.open(artifact / OVERLAY, 'r|gz') as archive:
-        for item in archive:
-            if not item.isfile() or not re.fullmatch('[a-f0-9]{64}', item.name):
-                raise ValueError('Invalid overlay entry')
-            with (blobs / item.name).open('xb') as out:
-                shutil.copyfileobj(archive.extractfile(item), out)
-    # Remove Constructor-only files and materialize precisely the captured home.
+    # Assemble authenticated overlay bytes straight into the staging tree. A
+    # separate blob directory would write and reopen tens of thousands of files.
     for name, p in reversed(list(tree(stage))):
         if name not in records:
             remove(p)
+    overlays = {}
     hashes = {}
     for name, entry in records.items():
         p = stage / name
-        kind = entry['type']
-        if kind == 'dir':
+        if entry['type'] == 'dir':
             if p.is_symlink() or (p.exists() and not p.is_dir()):
                 remove(p)
             p.mkdir(exist_ok=True)
-        elif kind == 'link':
-            remove(p)
-            p.symlink_to(replace(entry['to'], mapping))
-        elif kind == 'hardlink':
-            remove(p)
-            os.link(stage / entry['to'], p)
-        else:
-            content = entry['content']
-            if content in ('native', 'native-prefix'):
-                if p.is_symlink() or not p.is_file():
-                    raise ValueError(f'Missing Constructor file: {name}')
-                data = p.read_bytes()
-                if content == 'native' and digest(data) != entry['sha']:
+        elif entry['type'] == 'file':
+            if entry['content'] not in ('native', 'native-prefix'):
+                overlays.setdefault(entry['sha'], []).append(name)
+                continue
+            if p.is_symlink() or not p.is_file():
+                raise ValueError(f'Missing Constructor file: {name}')
+            data = p.read_bytes()
+            hashes[name] = digest(data)
+            if entry['content'] == 'native':
+                if hashes[name] != entry['sha']:
                     raise ValueError(f'Constructor content mismatch: {name}')
-                if content == 'native-prefix' and (os.fsencode(final) not in data or
-                        native_fingerprint(p, data, final) != entry['fingerprint']):
-                    raise ValueError(f'Linked bytes differ from the captured package: {name}')
-            else:
-                data = (blobs / entry['sha']).read_bytes()
-                if digest(data) != entry['sha']:
-                    raise ValueError(f'Overlay checksum mismatch: {name}')
-                remove(p)
-                if content in ('text', 'pyc', 'msgpack'):
-                    data = rewrite(data, content, mapping)
-                p.write_bytes(data)
-                if content == 'macho':
-                    relocate_macho(p, mapping)
-                    data = p.read_bytes()
+            elif os.fsencode(final) not in data or native_fingerprint(p, data, final) != entry['fingerprint']:
+                raise ValueError(f'Linked bytes differ from the captured package: {name}')
             if any(root in data for root in stale):
                 raise ValueError(f'Build path remains in {name}')
-            hashes[name] = digest(data)
+    with tarfile.open(artifact / OVERLAY, 'r|gz') as archive:
+        for item in archive:
+            if not item.isfile() or item.name not in overlays:
+                raise ValueError('Unexpected overlay entry')
+            source = archive.extractfile(item).read()
+            if digest(source) != item.name:
+                raise ValueError(f'Overlay checksum mismatch: {item.name}')
+            for name in overlays.pop(item.name):
+                p = stage / name
+                entry = records[name]
+                kind = entry['content']
+                data = rewrite(source, kind, mapping) if kind in ('text', 'pyc', 'msgpack') else source
+                remove(p)
+                p.write_bytes(data)
+                if kind == 'macho':
+                    relocate_macho(p, mapping)
+                    data = p.read_bytes()
+                if any(root in data for root in stale):
+                    raise ValueError(f'Build path remains in {name}')
+                hashes[name] = item.name if kind == 'blob' else digest(data)
+    if overlays:
+        raise ValueError('Incomplete home overlay')
+    for name, entry in records.items():
+        p = stage / name
+        if entry['type'] == 'link':
+            remove(p)
+            p.symlink_to(replace(entry['to'], mapping))
+        elif entry['type'] == 'hardlink':
+            remove(p)
+            os.link(stage / entry['to'], p)
     # A package record's installed-file hash refers to bytes at the destination.
     for p in (stage / PREFIX / 'conda-meta').glob('*.json'):
         record = json.loads(p.read_bytes())
@@ -278,10 +346,20 @@ def assemble(stage, final, artifact, work):
             hashes[p.relative_to(stage).as_posix()] = digest(p.read_bytes())
     for name, entry in reversed(list(records.items())):
         p = stage / name
+        for key, encoded in entry.get('attributes', {}).items():
+            data = base64.b64decode(encoded)
+            if libc.setxattr(os.fsencode(p), os.fsencode(key), data, len(data), 0, NOFOLLOW) != 0:
+                raise OSError(ctypes.get_errno(), str(p))
+        if entry.get('signed'):
+            check = ['/usr/bin/codesign', '--verify', p]
+            if subprocess.run(check, stderr=subprocess.DEVNULL).returncode:
+                subprocess.run(['/usr/bin/codesign', '-s', '-', '-f', p], check=True, stderr=subprocess.PIPE)
+                subprocess.run(check, check=True, stderr=subprocess.PIPE)
         os.chmod(p, entry['mode'], follow_symlinks=False)
         os.utime(p, ns=(entry['mtime'], entry['mtime']), follow_symlinks=False)
     # Reopen the finished filesystem independently of the write operations.
     seen = set()
+    file_inodes = set()
     for name, p in tree(stage):
         entry = records[name]
         seen.add(name)
@@ -289,6 +367,13 @@ def assemble(stage, final, artifact, work):
         kind = entry['type']
         if KINDS[stat.S_IFMT(st.st_mode)] != ('file' if kind == 'hardlink' else kind) or stat.S_IMODE(st.st_mode) != entry['mode']:
             raise ValueError(f'Wrong file type or permissions: {name}')
+        if kind == 'file' and st.st_nlink > 1:
+            inode = (st.st_dev, st.st_ino)
+            if inode in file_inodes:
+                raise ValueError(f'Unexpected hard link: {name}')
+            file_inodes.add(inode)
+        if entry.get('attributes') and attributes(p)[0] != entry['attributes']:
+            raise ValueError(f'Wrong extended attributes: {name}')
         if kind == 'link' and os.readlink(p) != replace(entry['to'], mapping):
             raise ValueError(f'Wrong link: {name}')
         if kind == 'hardlink' and not p.samefile(stage / entry['to']):

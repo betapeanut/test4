@@ -18,6 +18,7 @@ jobs:
     runs-on: macos-15
     timeout-minutes: 90
     outputs:
+      engine: ${{ steps.compat.outputs.engine }}
       artifact-id: ${{ steps.bundle.outputs.artifact-id }}
       digest: ${{ steps.bundle.outputs.artifact-digest }}
     steps:
@@ -29,6 +30,9 @@ jobs:
           node-version: 22
       - name: Install the published release
         run: bash scripts/install-release.sh
+      - name: Record the bundled engine
+        id: compat
+        run: node -p '"engine=" + require(process.env.PINOKIOD_ROOT + "/package.json").version' >> "$GITHUB_OUTPUT"
       - name: Install packaging tools
         id: tools
         uses: mamba-org/setup-micromamba@v2
@@ -45,7 +49,7 @@ jobs:
       - uses: actions/upload-artifact@v4
         id: bundle
         with:
-          name: macos-arm64-home-${{ inputs.version }}
+          name: macos-arm64-home-v2-${{ inputs.version }}
           path: ${{ runner.temp }}/bootstrap-pilot/artifact
           compression-level: 0
           if-no-files-found: error
@@ -53,7 +57,11 @@ jobs:
 
   verify:
     needs: build
-    runs-on: macos-15
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [macos-15, macos-26]
+    runs-on: ${{ matrix.os }}
     timeout-minutes: 60
     steps:
       - uses: actions/checkout@v4
@@ -66,7 +74,7 @@ jobs:
         run: bash scripts/install-release.sh
       - uses: actions/download-artifact@v4
         with:
-          name: macos-arm64-home-${{ inputs.version }}
+          name: macos-arm64-home-v2-${{ inputs.version }}
           path: ${{ runner.temp }}/bootstrap-pilot/artifact
       - name: Restore into two fresh homes
         run: node scripts/verify-bootstrap.cjs
@@ -97,22 +105,23 @@ jobs:
         env:
           GH_TOKEN: ${{ github.token }}
           GH_REPO: ${{ github.repository }}
+          ENGINE: ${{ needs.build.outputs.engine }}
           ARTIFACT_ID: ${{ needs.build.outputs.artifact-id }}
           ARTIFACT_DIGEST: ${{ needs.build.outputs.digest }}
         run: |
           tag="v$PINOKIONET_VERSION"
-          asset=macos-arm64-home.zip
+          asset=macos-arm64-home-v2.zip
           gh api "repos/$GH_REPO/actions/artifacts/$ARTIFACT_ID/zip" > "$asset"
           echo "${ARTIFACT_DIGEST#sha256:}  $asset" | sha256sum --check
 
           release=$(gh api --paginate --slurp "repos/$GH_REPO/releases?per_page=100" |
             jq -c --arg tag "$tag" '[.[][] | select(.tag_name == $tag)][0]')
           if [[ "$release" == null ]]; then
-            gh release create "$tag" "$asset" --target "$GITHUB_SHA" --title "$tag" --notes ""
+            gh release create "$tag" "$asset#pinokiod@$ENGINE" --target "$GITHUB_SHA" --title "$tag" --notes ""
           elif jq -e '.draft' <<< "$release" > /dev/null; then
             # Resume a bot-created draft left by an interrupted upload.
             jq -e '.author.login == "github-actions[bot]"' <<< "$release" > /dev/null
-            gh release upload "$tag" "$asset" --clobber
+            gh release upload "$tag" "$asset#pinokiod@$ENGINE" --clobber
             gh release edit "$tag" --draft=false
           elif ! jq -e --arg name "$asset" 'any(.assets[]; .name == $name and .state == "uploaded" and .size > 0)' <<< "$release" > /dev/null; then
             # GitHub can leave an empty asset after a failed upload.
@@ -120,5 +129,5 @@ jobs:
             if [[ -n "$incomplete" ]]; then
               gh api --method DELETE "repos/$GH_REPO/releases/assets/$incomplete"
             fi
-            gh release upload "$tag" "$asset"
+            gh release upload "$tag" "$asset#pinokiod@$ENGINE"
           fi
