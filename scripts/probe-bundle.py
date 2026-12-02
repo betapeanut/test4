@@ -16,7 +16,7 @@ ROOT, SOURCE, ENGINE, PREFIX = (base[k] for k in ("ROOT","SOURCE","ENGINE","PREF
 WIN, env_for, run = (base[k] for k in ("WIN","env_for","run"))
 SCRIPTS=Path(__file__).resolve().parent
 ART=ROOT/"asset"
-INSTALLER=ART/("runtime.exe" if WIN else "runtime.sh")
+INSTALLER=ART/("windows-home.tar.gz" if WIN else "runtime.sh")
 
 def python_at(prefix):
     return prefix/("python.exe" if WIN else "bin/python")
@@ -26,7 +26,7 @@ def env_at(home,profile,offline=False):
     pre=home/"bin/miniforge"
     dirs=[pre,pre/"Library/bin",pre/"Scripts",pre/"condabin"] if WIN else [pre/"bin"]
     env["PATH"]=os.pathsep.join([*(str(d) for d in dirs),env["PATH"]])
-    env.update(PINOKIONET_VERSION="0.1.0",PINOKIOD_VERSION="8.4.3",PYTHONDONTWRITEBYTECODE="1")
+    env.update(PINOKIONET_VERSION=base["REQUESTED"],PINOKIOD_VERSION=json.loads((ENGINE/"package.json").read_bytes())["version"],PYTHONDONTWRITEBYTECODE="1")
     return env
 
 def sums():
@@ -50,7 +50,7 @@ def build():
     requested=json.loads(subprocess.check_output([str(python_at(PREFIX)),"-I","-B","-c","from conda.history import History;import sys,json;print(json.dumps(sorted(map(str,History(sys.prefix).get_requested_specs_map().values()))))"],env=env,text=True))
     assert requested
     shutil.copy2(PREFIX/"conda-meta/pinned",recipe/"pinned")
-    conf=dict(name="Bootstrap",version="0.1.0",installer_type="exe" if WIN else "sh",installer_filename=INSTALLER.name,
+    conf=dict(name="Bootstrap",version=base["REQUESTED"],installer_type="exe" if WIN else "sh",installer_filename=INSTALLER.name,
               channels=["conda-forge"],condarc={"channels":["conda-forge"]},environment_file=str(lock),
               user_requested_specs=requested,extra_files=[{"pinned":"conda-meta/pinned"}],initialize_conda=False,register_envs=False)
     if WIN:
@@ -72,16 +72,13 @@ def build():
             raise RuntimeError("These packages require a newer glibc than the Linux bootstrap supports")
         if requirements: conf["virtual_specs"]=["__glibc>="+".".join(map(str,max(requirements)))]
     (recipe/"construct.yaml").write_text(json.dumps(conf))
-    builder=Path(os.environ["NATIVE_BUILDER"])
-    ctor=builder/("Scripts/constructor.exe" if WIN else "bin/constructor")
-    if not ctor.is_file(): raise FileNotFoundError(ctor)
-    micro=next(p for p in ([builder/"Library/bin/micromamba.exe",builder/"Scripts/micromamba.exe",builder/"micromamba.exe"] if WIN else [builder/"bin/micromamba"]) if p.is_file())
-    buildenv=dict(env)
-    buildenv["PATH"] = os.pathsep.join([str(builder/("Library/bin" if WIN else "bin")),str(builder/"Scripts"),str(builder),os.environ["PATH"]])
-    buildenv["CONDA_EXE"]=str(PREFIX/("Scripts/conda.exe" if WIN else "bin/conda"))
     print("LOCK",len(rows),"packages",conf.get("virtual_specs",[]),flush=True)
-    extractor=[] if WIN else ["--conda-exe",micro]
-    run("constructor",[ctor,*extractor,"--output-dir",ART,recipe],buildenv)
+    if not WIN:
+        builder=Path(os.environ["NATIVE_BUILDER"])
+        ctor,micro=builder/"bin/constructor",builder/"bin/micromamba"
+        buildenv=dict(env,CONDA_EXE=str(PREFIX/"bin/conda"))
+        buildenv["PATH"]=str(builder/"bin")+os.pathsep+os.environ["PATH"]
+        run("constructor",[ctor,"--conda-exe",micro,"--output-dir",ART,recipe],buildenv)
     empty=ROOT/"empty"
     empty.mkdir(exist_ok=True)
     shutil.copy2(SCRIPTS/"home-image.py",ART/"home-image.py")

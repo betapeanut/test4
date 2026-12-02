@@ -12,6 +12,8 @@ home = root / 'factory/home'
 archive = root / 'seed-fixture.tar.gz'
 
 def save():
+    global home
+    if not home.exists(): home = root/'factory/factory-unavailable'
     if json.loads((home/'key.json').read_text()) != {} or any((home/'api').iterdir()):
         raise ValueError('Only a fresh CI-managed home may be retained')
     manifest = []
@@ -40,7 +42,7 @@ def save():
                 manifest.append((name,which,dest,st.st_mode,st.st_mtime_ns,st.st_file_attributes))
                 if which=='dir': capture(p)
         capture(home)
-        encoded=json.dumps([str(home),manifest]).encode()
+        encoded=json.dumps([str(root/'factory/home'),manifest]).encode()
         m=tarfile.TarInfo('fixture.json');m.size=len(encoded)
         tar.addfile(m,io.BytesIO(encoded))
     print('Retained Windows seed',len(manifest),'entries',archive.stat().st_size,'bytes',flush=True)

@@ -13,6 +13,7 @@ import tempfile
 import time
 
 WIN = os.name == "nt"
+REQUESTED = os.environ.get("PINOKIONET_VERSION") or json.loads((Path(__file__).resolve().parents[1]/"package.json").read_text())["version"]
 ROOT = Path(os.environ["NATIVE_PROBE_ROOT"]).resolve()
 SOURCE = Path(os.environ.get("NATIVE_PROBE_HOME", ROOT / "factory" / "home")).resolve()
 ENGINE = ROOT / "packages" / "node_modules" / "pinokiod"
@@ -61,10 +62,10 @@ def install_wrapper(profile):
     ROOT.mkdir(parents=True,exist_ok=True)
     env=env_for(SOURCE,profile)
     npm=shutil.which("npm.cmd" if WIN else "npm")
-    secs=run("npm",[npm,"install","--prefix",ROOT/"packages","--no-audit","--no-fund","pinokionet@0.1.0"],env)
+    secs=run("npm",[npm,"install","--prefix",ROOT/"packages","--no-audit","--no-fund","pinokionet@"+REQUESTED],env)
     wrapper=json.loads((ENGINE.parent/"pinokionet/package.json").read_text())
     version=json.loads((ENGINE/"package.json").read_text())["version"]
-    assert wrapper["version"]=="0.1.0" and version==wrapper["dependencies"]["pinokiod"]=="8.4.3"
+    assert wrapper["version"]==REQUESTED and version==wrapper["dependencies"]["pinokiod"]
     print("ENGINE",version,"HOST",platform.system(),platform.release(),platform.machine(),flush=True)
     return secs
 

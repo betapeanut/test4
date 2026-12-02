@@ -61,8 +61,9 @@ async function restore({ home, engine, verify, beforeCommit = () => {}, progress
     progress('Restoring the managed runtime…\n')
     const stagedPrefix = path.join(stage, 'bin/miniforge')
     if (process.platform === 'win32') {
-      await run(path.join(artifact, 'runtime.exe'), ['/S', '/InstallationType=JustMe', '/RegisterPython=0', '/AddToPath=0',
-        '/NoRegistry=1', '/NoShortcuts=1', '/D=' + stagedPrefix], env, progress)
+      const tar = path.join(process.env.SystemRoot, 'System32', 'tar.exe')
+      await run(tar, ['-xzf', path.join(artifact, 'windows-home.tar.gz'), '-C', stage], env, progress)
+      env.PATH = [stagedPrefix, path.join(stagedPrefix, 'Library/bin'), env.PATH].join(path.delimiter)
     } else {
       const installer = process.platform === 'darwin' ? 'bootstrap.sh' : 'runtime.sh'
       await run('/bin/bash', [path.join(artifact, installer), '-b', '-p', stagedPrefix], env, progress)

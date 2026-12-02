@@ -1,6 +1,7 @@
 """Build and restore a complete macOS Pinokio home relative to its selected location."""
 import base64
 import ctypes
+from contextlib import ExitStack
 import gzip
 import hashlib
 import io
@@ -146,7 +147,18 @@ def rewrite(data, kind, mapping):
     uris = {Path(old).as_uri(): Path(new).as_uri() for old, new in mapping.items()}
     if kind == 'json':
         mapping = {json.dumps(old)[1:-1]: json.dumps(new, ensure_ascii=False)[1:-1] for old, new in mapping.items()}
-    return replace(data, {**mapping, **uris})
+    rewritten = replace(data, {**mapping, **uris})
+    # Re-link long wheel entry points the same way pip creates them on POSIX.
+    # Kernel shebang parsing has a shorter limit than Conda binary prefix slots.
+    if sys.platform == 'linux' and kind == 'text' and rewritten.startswith(b'#!'):
+        first, sep, body = rewritten.partition(b'\n')
+        interp = re.fullmatch(rb'#!(/[^\s]+/python(?:[0-9]+(?:\.[0-9]+)*)?)([^\r\n]*)', first)
+        if interp and len(first) + len(sep) > 127:
+            import shlex
+            from pip._vendor.distlib.scripts import ScriptMaker
+            executable = os.fsencode(shlex.quote(os.fsdecode(interp[1])))
+            rewritten = ScriptMaker(None, None)._build_shebang(executable, interp[2]) + body
+    return rewritten
 
 
 def relocate_macho(file, mapping):
@@ -278,10 +290,15 @@ def capture(home, calibration, artifact, roots):
     forms = path_forms({v: v for v in roots.values()})
     byte_roots = [os.fsencode(p) for p in forms]
     wide_roots = [p.encode('utf-16-le') for p in forms] if WIN else []
-    packages = {} if MAC else package_files(home)
+    packages = {} if MAC or WIN else package_files(home)
     records, inodes, blobs = {}, {}, set()
-    native = prefix_hashes(home)
-    with tarfile.open(artifact / OVERLAY, 'w:gz', compresslevel=3) as archive:
+    native = prefix_hashes(home) if MAC else {}
+    with ExitStack() as stack:
+        archive = stack.enter_context(tarfile.open(artifact / OVERLAY, 'w:gz', compresslevel=3))
+        if WIN:
+            # A fresh Windows prefix runs from its own directory. Store the exact
+            # installed bytes, including pip's changes and duplicate-file topology.
+            base = stack.enter_context(tarfile.open(artifact / 'windows-home.tar.gz', 'w:gz', compresslevel=3))
         for name, p in tree(home):
             st = p.lstat()
             kind = 'junction' if junction(st) else KINDS[stat.S_IFMT(st.st_mode)]
@@ -301,6 +318,11 @@ def capture(home, calibration, artifact, roots):
             key = st.st_dev, st.st_ino
             if st.st_nlink > 1 and key in inodes:
                 entry.update(type='hardlink', to=inodes[key])
+                if WIN and records[inodes[key]].get('content') == 'native':
+                    item = tarfile.TarInfo(name)
+                    item.type = tarfile.LNKTYPE
+                    item.linkname = inodes[key]
+                    base.addfile(item)
                 continue
             if st.st_nlink > 1:
                 inodes[key] = name
@@ -308,6 +330,12 @@ def capture(home, calibration, artifact, roots):
             sha = entry['sha'] = digest(data)
             has_wide = any(root in data for root in wide_roots)
             has_paths = has_wide or any(root in data for root in byte_roots)
+            if WIN and not has_paths:
+                entry['content'] = 'native'
+                item = tarfile.TarInfo(name)
+                item.size, item.mode = len(data), 0o755
+                base.addfile(item, io.BytesIO(data))
+                continue
             origin, row = packages.get(name, (None, {}))
             if origin and not name.endswith('.pyc') and sha in (row.get('sha256'), row.get('sha256_in_prefix')):
                 entry['content'] = 'package'
@@ -389,8 +417,10 @@ def assemble(stage, final, artifact):
     mapping = {old: dest[key] for key, old in manifest['roots'].items()}
     forms = path_forms(mapping)
     old_roots = [p for p, new in forms.items() if p != new and not any(p in v for v in forms.values())]
+    if stage != final:
+        old_roots.extend(path_forms({str(stage):str(final)}))
     stale = [os.fsencode(p) for p in old_roots] + ([p.encode('utf-16-le') for p in old_roots] if WIN else [])
-    installed = {} if MAC else package_files(stage)
+    installed = {} if MAC or WIN else package_files(stage)
     records = manifest['entries']
     # Assemble authenticated overlay bytes straight into the staging tree. A
     # separate blob directory would write and reopen tens of thousands of files.

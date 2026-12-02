@@ -63,7 +63,7 @@ async function main() {
   assert.ok(!check.error && !check.install_required && !check.requirements_pending, 'Incomplete dev preset')
   assert.equal(canonical(path.join(home,'bin','miniconda')),canonical(prefix))
   const python=bin(prefix,'python')
-  const info=JSON.parse(run(python,['-I','-c','import sys,ssl,sqlite3,pip,json; print(json.dumps([sys.prefix,ssl.OPENSSL_VERSION,sqlite3.sqlite_version,pip.__version__]))']))
+  const info=JSON.parse(run(python,['-I','-c','import sys,ssl,sqlite3,pip,json; assert ssl.create_default_context().get_ca_certs(); print(json.dumps([sys.prefix,ssl.OPENSSL_VERSION,sqlite3.sqlite_version,pip.__version__]))']))
   assert.equal(canonical(info[0]),canonical(prefix))
   const expected=pkg('kernel/bin/conda-pins').PIP_WHEEL.version
   assert.equal(info[3],expected)
@@ -71,11 +71,9 @@ async function main() {
   assert.equal(canonical(ref),canonical(bin(prefix,'node')))
   for (const [name,flag] of [['git','--version'],['ffmpeg','-version'],['uv','--version']]) console.log('TOOL',name,run(bin(prefix,name),[flag]).split(/\r?\n/)[0])
   run(bin(helper,'python'),['-I','-c','import fastapi,uvicorn,importlib_metadata'])
-  if (win) {
-    run(bin(helper,'uvicorn'), ['--version'])
-    assert.match(run(bin(prefix,'pip'), ['--version']), /pip /)
-    assert.match(run(bin(helper,'pip'), ['--version']), /pip /)
-  }
+  run(bin(helper,'uvicorn'), ['--version'])
+  assert.match(run(bin(prefix,'pip'), ['--version']), /pip /)
+  assert.match(run(bin(helper,'pip'), ['--version']), /pip /)
   const cliDir=path.join(home,win?'bin/npm':'bin/npm/bin')
   for (const [name,flag] of [['bluefairy','--version'],['pterm','--help']]) run(path.join(cliDir,name+(win?'.cmd':'')),[flag])
   const trial=fs.mkdtempSync(path.join(os.tmpdir(),'native-venv-')), venv=path.join(trial,'env')
