@@ -417,6 +417,27 @@ def remove(p):
         p.unlink()
 
 
+def windows_link_time(file, ns):
+    # Python 3.10 on Windows cannot use os.utime(..., follow_symlinks=False).
+    # Open the junction itself; its final target is intentionally still absent.
+    from ctypes import wintypes as w
+    dll = ctypes.WinDLL('kernel32', use_last_error=True)
+    dll.CreateFileW.argtypes = (w.LPCWSTR, w.DWORD, w.DWORD, w.LPVOID, w.DWORD, w.DWORD, w.HANDLE)
+    dll.CreateFileW.restype = w.HANDLE
+    dll.SetFileTime.argtypes = (w.HANDLE,) + (ctypes.POINTER(w.FILETIME),) * 3
+    dll.CloseHandle.argtypes = (w.HANDLE,)
+    handle = dll.CreateFileW(str(file), 0x100, 7, None, 3, 0x02200000, None)
+    if handle == ctypes.c_void_p(-1).value:
+        raise ctypes.WinError(ctypes.get_last_error())
+    ticks = ns // 100 + 116444736000000000
+    stamp = ctypes.byref(w.FILETIME(ticks & 0xffffffff, ticks >> 32))
+    try:
+        if not dll.SetFileTime(handle, None, stamp, stamp):
+            raise ctypes.WinError(ctypes.get_last_error())
+    finally:
+        dll.CloseHandle(handle)
+
+
 def manifest_at(artifact):
     with gzip.open(artifact / MANIFEST, 'rt') as src:
         return json.load(src)
@@ -550,13 +571,17 @@ def assemble(stage, final, artifact):
             if subprocess.run(check, stderr=subprocess.DEVNULL).returncode:
                 subprocess.run(['/usr/bin/codesign', '-s', '-', '-f', p], check=True, stderr=subprocess.PIPE)
                 subprocess.run(check, check=True, stderr=subprocess.PIPE)
+        timestamps = (entry['mtime'], entry['mtime'])
         if entry['type'] not in ('link', 'junction'):
+            os.utime(p, ns=timestamps)
             os.chmod(p, entry['mode'])
-        elif not WIN and stat.S_IMODE(p.lstat().st_mode) != entry['mode']:
-            # Most Linux filesystems give symlinks mode 0777. Older glibc
-            # versions reject AT_SYMLINK_NOFOLLOW even on ordinary files.
-            os.chmod(p, entry['mode'], follow_symlinks=False)
-        os.utime(p, ns=(entry['mtime'], entry['mtime']), follow_symlinks=False)
+        elif WIN:
+            windows_link_time(p, entry['mtime'])
+        else:
+            # On Linux link permissions are ordinarily fixed at 0777.
+            if stat.S_IMODE(p.lstat().st_mode) != entry['mode']:
+                os.chmod(p, entry['mode'], follow_symlinks=False)
+            os.utime(p, ns=timestamps, follow_symlinks=False)
     # Reopen the finished filesystem independently of the write operations.
     seen = set()
     file_inodes = set()
