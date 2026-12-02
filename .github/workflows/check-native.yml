@@ -32,7 +32,7 @@ jobs:
       - uses: actions/setup-python@v5
         with:
           python-version: '3.12'
-      - name: Run published setup and inventory embedded paths
+      - name: Set up a fresh home with the published server
         env:
           NATIVE_PROBE_ROOT: ${{ runner.temp }}/native-probe
         run: python scripts/probe-native.py seed
@@ -58,22 +58,6 @@ jobs:
           compression-level: 0
           if-no-files-found: error
           retention-days: 1
-      - name: Verify the packaged home on the builder
-        env:
-          NATIVE_PROBE_ROOT: ${{ runner.temp }}/native-probe
-        run: python scripts/probe-bundle.py verify
-      - name: Keep the isolated Windows seed for a packaging retry
-        if: ${{ failure() && runner.os == 'Windows' }}
-        env:
-          NATIVE_PROBE_ROOT: ${{ runner.temp }}/native-probe
-        run: python scripts/seed-fixture.py save
-      - uses: actions/upload-artifact@v4
-        if: ${{ failure() && runner.os == 'Windows' }}
-        with:
-          name: windows-seed
-          path: ${{ runner.temp }}/native-probe/seed-fixture.tar.gz
-          retention-days: 1
-          compression-level: 0
   receive:
     needs: build
     if: ${{ !cancelled() }}

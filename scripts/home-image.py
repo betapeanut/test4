@@ -512,8 +512,13 @@ def assemble(stage, final, artifact):
             else:
                 p.symlink_to(target, target_is_directory=entry.get('directory', False))
         elif entry['type'] == 'hardlink':
+            original = stage / entry['to']
+            # The Windows base archive already reconstitutes its native hard
+            # links. Loaded DLLs share those inodes with the package cache.
+            if not p.is_symlink() and p.is_file() and p.samefile(original):
+                continue
             remove(p)
-            os.link(stage / entry['to'], p)
+            os.link(original, p)
     # A package record's installed-file hash refers to bytes at the destination.
     for p in (stage / PREFIX / 'conda-meta').glob('*.json'):
         record = json.loads(p.read_bytes())
