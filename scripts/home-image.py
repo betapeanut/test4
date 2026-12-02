@@ -590,7 +590,14 @@ def assemble(stage, final, artifact):
                 subprocess.run(['/usr/bin/codesign', '-s', '-', '-f', p], check=True, stderr=subprocess.PIPE)
                 subprocess.run(check, check=True, stderr=subprocess.PIPE)
         timestamps = (entry['mtime'], entry['mtime'])
-        if entry['type'] not in ('link', 'junction'):
+        if MAC:
+            if entry['type'] == 'dir' and entry['mode'] & stat.S_ISGID and p.lstat().st_gid not in {*os.getgroups(), os.getegid()}:
+                os.chown(p, -1, os.getegid(), follow_symlinks=False)
+            # macOS sandbox-exec masks setgid on chmod(), even for our own
+            # group. lchmod preserves the Conda cache mode inside the sandbox.
+            os.chmod(p, entry['mode'], follow_symlinks=False)
+            os.utime(p, ns=timestamps, follow_symlinks=False)
+        elif entry['type'] not in ('link', 'junction'):
             os.utime(p, ns=timestamps)
             os.chmod(p, entry['mode'])
         elif WIN:
@@ -610,7 +617,7 @@ def assemble(stage, final, artifact):
         kind = entry['type']
         actual = 'junction' if junction(st) else KINDS[stat.S_IFMT(st.st_mode)]
         if actual != ('file' if kind == 'hardlink' else kind) or stat.S_IMODE(st.st_mode) != entry['mode']:
-            raise ValueError(f'Wrong file type or permissions: {name}')
+            raise ValueError(f'{name}: expected {kind} mode {entry["mode"]:o}, found {actual} mode {stat.S_IMODE(st.st_mode):o}')
         if kind == 'file' and st.st_nlink > 1:
             inode = (st.st_dev, st.st_ino)
             if inode in file_inodes:

@@ -20,14 +20,34 @@ detectCommandLineTools().then(status => {
 })
 JS
 start=$SECONDS
-env -i HOME="$profile" PATH="$PATH" SHELL=/bin/bash USER="$(id -un)" LANG=en_US.UTF-8 \
-  NODE_DISABLE_COMPILE_CACHE=1 HOMEBREW_NO_BOOTSNAP=1 TMPDIR="$PILOT_DIR/source-tmp" HOMEBREW_TEMP="$profile/brew-tmp" CI=true PINOKIO_HOME="$source_home" PINOKIO_SETUP_MODE=dev \
-  node "$PINOKIOD_ROOT/script/install-mode.js" > "$PILOT_DIR/scratch-install.log" 2>&1 || {
+seed_env() {
+  env -i HOME="$profile" PATH="$PATH" SHELL=/bin/bash USER="$(id -un)" LANG=en_US.UTF-8 \
+    NODE_DISABLE_COMPILE_CACHE=1 HOMEBREW_NO_BOOTSNAP=1 TMPDIR="$PILOT_DIR/source-tmp" HOMEBREW_TEMP="$profile/brew-tmp" CI=true PINOKIO_HOME="$source_home" PINOKIO_SETUP_MODE=dev "$@"
+}
+seed_env node "$PINOKIOD_ROOT/script/install-mode.js" > "$PILOT_DIR/scratch-install.log" 2>&1 || {
     tail -n 100 "$PILOT_DIR/scratch-install.log" >&2
     exit 1
   }
-echo "$((SECONDS - start))" > "$artifact/scratch-seconds.txt"
+if [[ $(uname -m) == x86_64 && ! -x "$source_home/bin/homebrew/opt/gettext/bin/gettext" ]]; then
+  # The current formula no longer lists Intel bottles. Install Homebrew's
+  # published Sonoma bottles with the checksums from homebrew-core@21f6c4fc2bf9.
+  mkdir "$profile/bottles"
+  bottles=()
+  while read -r formula filename sha; do
+    bottle="$profile/bottles/$filename"
+    token=$(curl -fsSL --retry 3 "https://ghcr.io/token?service=ghcr.io&scope=repository:homebrew/core/$formula:pull" | jq -er .token)
+    curl -fsSL --retry 3 -H "Authorization: Bearer $token" "https://ghcr.io/v2/homebrew/core/$formula/blobs/sha256:$sha" -o "$bottle"
+    echo "$sha  $bottle" | shasum -a 256 -c -
+    bottles+=("$bottle")
+  done <<'BOTTLES'
+json-c json-c--0.19.sonoma.bottle.tar.gz 616cd6df4b887c15fbe14f1b8e15a1832d0e7790152bd5ae5c6469c896d96fae
+libunistring libunistring--1.4.2.sonoma.bottle.tar.gz fbb3a7908a19f306823dbd51b417705c73f710a9a1fb1e34ba7aa67a3c966094
+gettext gettext--1.0.sonoma.bottle.1.tar.gz e0072004be0db53c5f501d6ab2b78b9219067243f8989c40604720751dd6bdc4
+BOTTLES
+  seed_env HOMEBREW_NO_RELOCATE_BUILD_PREFIX=1 "$source_home/bin/homebrew/bin/brew" install "${bottles[@]}"
+fi
 "$source_home/bin/homebrew/opt/gettext/bin/gettext" --version
+echo "$((SECONDS - start))" > "$artifact/scratch-seconds.txt"
 
 "$prefix/bin/conda" list --prefix "$prefix" --no-pip --explicit --sha256 > "$artifact/explicit.txt"
 extractor="$(dirname "$CONSTRUCTOR_EXE")/micromamba"
