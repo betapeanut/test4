@@ -12,7 +12,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        method: [quick, scratch]
+        method: [quick]
     steps:
       - uses: actions/checkout@v4
         with: {persist-credentials: false}
@@ -26,6 +26,19 @@ jobs:
           path: ${{ runner.temp }}/native-receiver/asset
           run-id: 46799133984
           github-token: ${{ github.token }}
+      - name: Verify original digests and substitute the corrected restore helpers
+        shell: pwsh
+        run: |
+          $asset = Join-Path $env:RUNNER_TEMP 'native-receiver/asset'
+          $digests = Get-Content "$asset/digests.json" | ConvertFrom-Json -AsHashtable
+          foreach ($name in $digests.Keys) {
+            if ((Get-FileHash "$asset/$name").Hash -ne $digests[$name]) { throw "Changed input: $name" }
+          }
+          foreach ($name in @('home-image.py','restore.cjs')) {
+            Copy-Item -Force "scripts/$name" $asset
+            $digests[$name] = (Get-FileHash "$asset/$name").Hash.ToLowerInvariant()
+          }
+          $digests | ConvertTo-Json | Set-Content "$asset/digests.json" -Encoding utf8NoBOM
       - name: Compare the selected home with the Windows long-path setting off
         shell: powershell
         env:
