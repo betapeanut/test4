@@ -82,6 +82,9 @@ def seed():
     if (SOURCE/"bin"/"miniforge").exists(): raise ValueError("Expected a fresh seed")
     secs=install_wrapper(profile)
     env=env_for(SOURCE,profile)
+    if WIN:
+        # The dev ZIP does not use Visual Studio. Keep the runner's installs out of setup.
+        env.update({"ProgramFiles": str(profile), "ProgramFiles(x86)": str(profile)})
     node=shutil.which("node")
     if sys.platform == "darwin":
         # Stock setup opens an interactive installer if Apple's tools are missing.
