@@ -116,7 +116,8 @@ jobs:
           name: ${{ matrix.asset }}
           path: ${{ runner.temp }}/native-receiver/asset
       - name: Report transfer time
-        run: node -e "console.log('Download and extraction (seconds)', (Date.now() - Number(require('node:fs').readFileSync('download-start.txt'))) / 1000)"
+        run: |
+          node -e "const fs = require('node:fs'); const seconds = (Date.now() - Number(fs.readFileSync('download-start.txt'))) / 1000; fs.appendFileSync(process.env.GITHUB_STEP_SUMMARY, 'ZIP download and extraction took ' + seconds + ' seconds.\n\n'); console.log('Download and extraction (seconds)', seconds)"
       - name: Restore into two fresh homes
         if: runner.os != 'Windows'
         env:
@@ -130,6 +131,8 @@ jobs:
         if: runner.os == 'Windows'
         shell: powershell
         run: .\scripts\standard-receiver.ps1
+      - name: Report setup times
+        run: node -e "const fs = require('node:fs'); fs.appendFileSync(process.env.GITHUB_STEP_SUMMARY, fs.readFileSync(require('node:path').join(process.env.RUNNER_TEMP, 'native-receiver/timings.md')))"
 
   linux-abi:
     needs: build

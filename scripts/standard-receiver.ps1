@@ -45,3 +45,4 @@ Get-Content "$work\err.log" -Tail 35
 if (!(Test-Path "$work\verified.txt")) { throw 'The standard-account process did not complete both restores' }
 $receipts = @(Select-String -Path "$work\out.log" -Pattern '^NATIVE_RESTORE_OK ')
 if ($receipts.Count -ne 2) { throw "Expected two successful native restores; saw $($receipts.Count)" }
+Copy-Item "$work\timings.md" "$env:RUNNER_TEMP\native-receiver\timings.md"

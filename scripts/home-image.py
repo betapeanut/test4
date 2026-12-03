@@ -420,21 +420,25 @@ def assemble(stage, final, artifact):
                 remove(p)
             p.mkdir(exist_ok=True)
         elif entry['type'] == 'file':
-            if entry['content'] not in ('native', 'package'):
+            if entry['content'] == 'native':
+                # The Windows archive already contains these exact bytes. Verify
+                # them in the final tree walk, after all hard links are in place.
+                if not stat.S_ISREG(p.lstat().st_mode):
+                    raise ValueError(f'Expected a regular file in the native archive: {name}')
+                hashes[name] = entry['sha']
+                continue
+            if entry['content'] != 'package':
                 overlays.setdefault(entry['sha'], []).append(name)
                 continue
             if p.is_symlink() or not p.is_file():
                 raise ValueError(f'Missing Constructor file: {name}')
             data = p.read_bytes()
             hashes[name] = digest(data)
-            if entry['content'] == 'package':
-                origin, row = installed.get(name, (None, {}))
-                if origin != entry['package'] or row.get('sha256') != entry['file_hash']:
-                    raise ValueError(f'Different upstream package or file for {name}')
-                if hashes[name] != entry['sha'] and hashes[name] != row.get('sha256_in_prefix'):
-                    raise ValueError(f'Installed package hash mismatch: {name}')
-            elif hashes[name] != entry['sha']:
-                raise ValueError(f'Archive content mismatch: {name}')
+            origin, row = installed.get(name, (None, {}))
+            if origin != entry['package'] or row.get('sha256') != entry['file_hash']:
+                raise ValueError(f'Different upstream package or file for {name}')
+            if hashes[name] not in (entry['sha'], row.get('sha256_in_prefix')):
+                raise ValueError(f'Installed package hash mismatch: {name}')
             if any(root in data for root in stale):
                 raise ValueError(f'Build path remains in {name}')
     with tarfile.open(artifact / OVERLAY, 'r|gz') as archive:

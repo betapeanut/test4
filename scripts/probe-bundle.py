@@ -139,8 +139,13 @@ def restore(home,profile):
     for line in (ROOT/(label+".log")).read_text(encoding="utf8",errors="replace").splitlines():
         if line.startswith(("NATIVE_STAGE","NATIVE_RESTORE_OK","MEASURE","TOOL ","Verified all")):
             print(line,flush=True)
+        if line.startswith("MEASURE "):
+            measurement = json.loads(line.removeprefix("MEASURE "))
+            with (ROOT/"timings.md").open("a") as out:
+                out.write(f"| {home.name} | {measurement['restoreAndDevSeconds']:.1f} | {measurement['scratchSeconds']:.1f} |\n")
 
 def verify():
+    (ROOT/"timings.md").write_text("| Home | Restore and dev check (s) | Fresh setup (s) |\n| --- | ---: | ---: |\n")
     assert sums()==json.loads((ART/"digests.json").read_text())
     # Once factory and its profile are unavailable, no app can silently use the builder's interpreter.
     old=SOURCE.with_name("factory-unavailable")
