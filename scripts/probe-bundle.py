@@ -160,24 +160,20 @@ def verify():
         target2=loc/"deeper"/"independent"/"on-second-drive"
         assert target1.drive.lower()!=target2.drive.lower(), (target1,target2)
     else:
-        loc=Path(tempfile.mkdtemp(prefix="pinokio-verify-"))
+        # Mac folders under /private/tmp inherit wheel, including for a non-wheel user.
+        loc=Path(tempfile.mkdtemp(prefix="pinokio-verify-", dir="/private/tmp" if MAC else None))
         target2=loc/"longer"/"independent"/"custom-folder"
     for target in (target1,target2):
         profile=ROOT/"profiles"/target.name
         restore(target,profile)
-        if not WIN:
-            shutil.rmtree(target)
-        elif target == target1:
+        if target == target1:
             first_place=(target1/".pinokio-place").read_bytes()
-    if WIN:
-        # Both places stay on their drives after selection. The hosted VM owns
-        # the disposable directories, including Conda's read-only package files.
-        assert (target1/".pinokio-place").read_bytes()==first_place
-        assert (target2/".pinokio-place").read_bytes()!=first_place
-        first_prefix=target1/"bin/miniforge"
-        reported=subprocess.check_output([python_at(first_prefix),"-I","-c","import sys; print(sys.prefix)"],
-                                         env=env_at(target1,ROOT/"profiles"/target1.name),text=True).strip()
-        assert Path(reported).samefile(first_prefix)
+    assert (target1/".pinokio-place").read_bytes()==first_place
+    assert (target2/".pinokio-place").read_bytes()!=first_place
+    first_prefix=target1/"bin/miniforge"
+    reported=subprocess.check_output([python_at(first_prefix),"-I","-c","import sys; print(sys.prefix)"],
+                                     env=env_at(target1,ROOT/"profiles"/target1.name),text=True).strip()
+    assert Path(reported).samefile(first_prefix)
 
 if __name__=="__main__":
     if sys.argv[1]=="build": build()
