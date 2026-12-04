@@ -44,7 +44,7 @@ def build_runtime(lock, env):
               channels=["conda-forge"],condarc={"channels":["conda-forge"]},environment_file=str(lock),
               user_requested_specs=requested,extra_files=[{"pinned":"conda-meta/pinned"}],initialize_conda=False,register_envs=False)
     if WIN:
-        conf.update(register_python=False, keep_pkgs=True, menu_packages=[])
+        conf.update(register_python=False, keep_pkgs=True, menu_packages=[], check_path_spaces=False)
     elif not MAC:
         requirements=[]
         capacities=[]
