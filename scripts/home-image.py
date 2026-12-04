@@ -1,7 +1,6 @@
 """Build and restore the complete managed Pinokio home at its selected location."""
 import base64
 import ctypes
-from contextlib import ExitStack
 import gzip
 import hashlib
 import io
@@ -257,14 +256,9 @@ def capture(home, artifact, roots):
     forms = path_forms({v: v for v in roots.values()})
     byte_roots = [os.fsencode(p) for p in forms]
     wide_roots = [p.encode('utf-16-le') for p in forms] if WIN else []
-    packages = {} if WIN else package_files(home)
+    packages = package_files(home)
     records, inodes, blobs = {}, {}, set()
-    with ExitStack() as stack:
-        archive = stack.enter_context(tarfile.open(artifact / OVERLAY, 'w:gz', compresslevel=3))
-        if WIN:
-            # A fresh Windows prefix runs from its own directory. Store the exact
-            # installed bytes, including pip's changes and duplicate-file topology.
-            base = stack.enter_context(tarfile.open(artifact / 'windows-home.tar.gz', 'w:gz', compresslevel=3))
+    with tarfile.open(artifact / OVERLAY, 'w:gz', compresslevel=3) as archive:
         for name, p in tree(home):
             st = p.lstat()
             kind = 'junction' if junction(st) else KINDS[stat.S_IFMT(st.st_mode)]
@@ -284,11 +278,6 @@ def capture(home, artifact, roots):
             key = st.st_dev, st.st_ino
             if st.st_nlink > 1 and key in inodes:
                 entry.update(type='hardlink', to=inodes[key])
-                if WIN and records[inodes[key]].get('content') == 'native':
-                    item = tarfile.TarInfo(name)
-                    item.type = tarfile.LNKTYPE
-                    item.linkname = inodes[key]
-                    base.addfile(item)
                 continue
             if st.st_nlink > 1:
                 inodes[key] = name
@@ -296,14 +285,10 @@ def capture(home, artifact, roots):
             sha = entry['sha'] = digest(data)
             has_wide = any(root in data for root in wide_roots)
             has_paths = has_wide or any(root in data for root in byte_roots)
-            if WIN and not has_paths:
-                entry['content'] = 'native'
-                item = tarfile.TarInfo(name)
-                item.size, item.mode = len(data), 0o755
-                base.addfile(item, io.BytesIO(data))
-                continue
             origin, row = packages.get(name, (None, {}))
-            if origin and not name.endswith('.pyc') and sha in (row.get('sha256'), row.get('sha256_in_prefix')):
+            # The Windows Constructor backend installs at the staging path.
+            # Keep prefix-dependent files in the overlay so they use the final path.
+            if origin and not (WIN and has_paths) and not name.endswith('.pyc') and sha in (row.get('sha256'), row.get('sha256_in_prefix')):
                 entry['content'] = 'package'
                 entry['package'] = origin
                 entry['file_hash'] = row.get('sha256')
@@ -404,8 +389,10 @@ def assemble(stage, final, artifact):
             if name.startswith("\\\\"):
                 name = "UNC\\" + name[2:]
             stage = Path(namespace + name)
-    installed = {} if WIN else package_files(stage)
+    installed = package_files(stage)
     records = manifest['entries']
+    if WIN:
+        print('Preparing the installed files…', flush=True)
     # Assemble authenticated overlay bytes straight into the staging tree. A
     # separate blob directory would write and reopen tens of thousands of files.
     for name, p in reversed(list(tree(stage))):
@@ -420,27 +407,26 @@ def assemble(stage, final, artifact):
                 remove(p)
             p.mkdir(exist_ok=True)
         elif entry['type'] == 'file':
-            if entry['content'] == 'native':
-                # The Windows archive already contains these exact bytes. Verify
-                # them in the final tree walk, after all hard links are in place.
-                if not stat.S_ISREG(p.lstat().st_mode):
-                    raise ValueError(f'Expected a regular file in the native archive: {name}')
-                hashes[name] = entry['sha']
-                continue
             if entry['content'] != 'package':
                 overlays.setdefault(entry['sha'], []).append(name)
+                continue
+            origin, row = installed.get(name, (None, {}))
+            if origin != entry['package'] or row.get('sha256') != entry['file_hash']:
+                raise ValueError(f'Different upstream package or file for {name}')
+            if WIN:
+                # These bytes have no paths to rewrite. Check them once after assembly.
+                hashes[name] = entry['sha']
                 continue
             if p.is_symlink() or not p.is_file():
                 raise ValueError(f'Missing Constructor file: {name}')
             data = p.read_bytes()
             hashes[name] = digest(data)
-            origin, row = installed.get(name, (None, {}))
-            if origin != entry['package'] or row.get('sha256') != entry['file_hash']:
-                raise ValueError(f'Different upstream package or file for {name}')
             if hashes[name] not in (entry['sha'], row.get('sha256_in_prefix')):
                 raise ValueError(f'Installed package hash mismatch: {name}')
             if any(root in data for root in stale):
                 raise ValueError(f'Build path remains in {name}')
+    if WIN:
+        print('Applying the selected folder paths…', flush=True)
     with tarfile.open(artifact / OVERLAY, 'r|gz') as archive:
         for item in archive:
             if not item.isfile() or item.name not in overlays:
@@ -466,6 +452,8 @@ def assemble(stage, final, artifact):
                 hashes[name] = item.name if kind == 'blob' else digest(data)
     if overlays:
         raise ValueError('Incomplete home overlay')
+    if WIN:
+        print('Restoring file links and metadata…', flush=True)
     for name, entry in records.items():
         p = stage / name
         if entry['type'] in ('link', 'junction'):
@@ -481,8 +469,7 @@ def assemble(stage, final, artifact):
                 p.symlink_to(target, target_is_directory=entry.get('directory', False))
         elif entry['type'] == 'hardlink':
             original = stage / entry['to']
-            # The Windows base archive already reconstitutes its native hard
-            # links. Loaded DLLs share those inodes with the package cache.
+            # Reuse package-cache hard links, including DLLs loaded by Python.
             if not p.is_symlink() and p.is_file() and p.samefile(original):
                 continue
             remove(p)
@@ -537,6 +524,8 @@ def assemble(stage, final, artifact):
                 os.chmod(p, entry['mode'], follow_symlinks=False)
             os.utime(p, ns=timestamps, follow_symlinks=False)
     # Reopen the finished filesystem independently of the write operations.
+    if WIN:
+        print(f'Verifying {len(records)} installed entries…', flush=True)
     seen = set()
     file_inodes = set()
     for name, p in tree(stage):

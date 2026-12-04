@@ -17,7 +17,7 @@ WIN, env_for, run = (base[k] for k in ("WIN","env_for","run"))
 SCRIPTS=Path(__file__).resolve().parent
 ART=ROOT/"asset"
 MAC = sys.platform == "darwin"
-INSTALLER = ART / {"darwin":"bootstrap.sh", "win32":"windows-home.tar.gz", "linux":"runtime.sh"}[sys.platform]
+INSTALLER = ART / {"darwin":"bootstrap.sh", "win32":"runtime.exe", "linux":"runtime.sh"}[sys.platform]
 
 def python_at(prefix):
     return prefix/("python.exe" if WIN else "bin/python")
@@ -40,10 +40,12 @@ def build_runtime(lock, env):
     requested=json.loads(subprocess.check_output([str(python_at(PREFIX)),"-I","-B","-c","from conda.history import History;import sys,json;print(json.dumps(sorted(map(str,History(sys.prefix).get_requested_specs_map().values()))))"],env=env,text=True))
     assert requested
     shutil.copy2(PREFIX/"conda-meta/pinned",recipe/"pinned")
-    conf=dict(name="Bootstrap",version=base["REQUESTED"],installer_type="sh",installer_filename=INSTALLER.name,
+    conf=dict(name="Bootstrap",version=base["REQUESTED"],installer_type="exe" if WIN else "sh",installer_filename=INSTALLER.name,
               channels=["conda-forge"],condarc={"channels":["conda-forge"]},environment_file=str(lock),
               user_requested_specs=requested,extra_files=[{"pinned":"conda-meta/pinned"}],initialize_conda=False,register_envs=False)
-    if not MAC:
+    if WIN:
+        conf.update(register_python=False, keep_pkgs=True, menu_packages=[])
+    elif not MAC:
         requirements=[]
         capacities=[]
         for record in (PREFIX/"conda-meta").glob("*.json"):
@@ -60,6 +62,12 @@ def build_runtime(lock, env):
             raise RuntimeError("These packages require a newer glibc than the Linux bootstrap supports")
         if requirements: conf["virtual_specs"]=["__glibc>="+".".join(map(str,max(requirements)))]
     builder = Path(os.environ["NATIVE_BUILDER"])
+    if WIN:
+        (recipe/"construct.yaml").write_text(json.dumps(conf))
+        buildenv = dict(env, CONDA_EXE=str(PREFIX/"Scripts/conda.exe"))
+        buildenv["PATH"] = os.pathsep.join([str(builder/"Library/bin"), str(builder/"Scripts"), str(builder), env["PATH"]])
+        run("constructor", [builder/"Scripts/constructor.exe", "--output-dir", ART, recipe], buildenv)
+        return
     ctor, micro = builder/"bin/constructor", builder/"bin/micromamba"
     record, = (builder/"conda-meta").glob("micromamba-[0-9]*.json")
     notices = Path(json.loads(record.read_bytes())["link"]["source"])/"info/licenses"
@@ -101,8 +109,7 @@ def build():
         if hashlib.sha256((PREFIX.parent/seed["filename"]).read_bytes()).hexdigest() != seed["sha256"]:
             raise RuntimeError("Cached pip seed differs from the published engine")
     (ART/"stock.json").write_text(json.dumps(stock))
-    if not WIN:
-        build_runtime(lock,env)
+    build_runtime(lock,env)
     shutil.copy2(SCRIPTS/"home-image.py",ART/"home-image.py")
     run("capture",[python_at(PREFIX),"-I","-B",ART/"home-image.py","capture",SOURCE,ART,ROOT/"source-profile",ROOT/"source-profile/tmp"],env)
     shutil.copy2(SCRIPTS/"restore.cjs",ART/"restore.cjs")
@@ -123,7 +130,7 @@ def check(home,profile):
         if ln.startswith(("TOOL ","NATIVE_RESTORE_OK")): print(ln,flush=True)
     return seconds
 
-def restore(home,profile):
+def restore(home,profile,scratch_seconds=None):
     if home.exists(): raise RuntimeError("Expected unused test prefix: "+str(home))
     home.mkdir(parents=True)
     env=env_at(home,profile,True)
@@ -137,12 +144,15 @@ def restore(home,profile):
     label="live-"+home.name
     run(label,[*offline_node(node),SCRIPTS/"probe-check.cjs","live",ART],env,timeout=1080)
     for line in (ROOT/(label+".log")).read_text(encoding="utf8",errors="replace").splitlines():
-        if line.startswith(("NATIVE_STAGE","NATIVE_RESTORE_OK","MEASURE","TOOL ","Verified all")):
+        if line.startswith(("NATIVE_STAGE","NATIVE_RESTORE_OK","MEASURE","TOOL ","Verified all",
+                            "Installing the bundled", "Preparing the installed", "Applying the selected",
+                            "Restoring file links", "Verifying ")):
             print(line,flush=True)
         if line.startswith("MEASURE "):
             measurement = json.loads(line.removeprefix("MEASURE "))
             with (ROOT/"timings.md").open("a") as out:
-                out.write(f"| {home.name} | {measurement['restoreAndDevSeconds']:.1f} | {measurement['scratchSeconds']:.1f} |\n")
+                baseline = measurement['scratchSeconds'] if scratch_seconds is None else scratch_seconds
+                out.write(f"| {home.name} | {measurement['restoreAndDevSeconds']:.1f} | {baseline:.1f} |\n")
 
 def verify():
     (ROOT/"timings.md").write_text("| Home | Restore and dev check (s) | Fresh setup (s) |\n| --- | ---: | ---: |\n")
@@ -153,19 +163,21 @@ def verify():
     origin_profile=ROOT/"source-profile"
     if origin_profile.exists(): origin_profile.rename(ROOT/"factory-profile-unavailable")
     target1=ROOT/"receiver-one"/"short"
+    scratch_seconds = None
     if WIN:
         parent=Path(os.environ["SystemDrive"]+os.sep)/"Users"/"Public"
         parent=Path(os.environ.get("NATIVE_SECOND_DRIVE_ROOT",parent))
         loc=Path(tempfile.mkdtemp(prefix="pinokio-verify-",dir=parent))
-        target2=loc/"deeper"/"independent"/"on-second-drive"
+        target2=loc/"deeper"/"independent"/"on second drive"
         assert target1.drive.lower()!=target2.drive.lower(), (target1,target2)
+        scratch_seconds = base["scratch"](ROOT/"receiver-one"/"scratch", ROOT/"profiles"/"scratch")
     else:
         # On macOS /tmp aliases /private/tmp and its folders inherit the wheel group.
         loc=Path(tempfile.mkdtemp(prefix="pinokio-verify-", dir="/tmp" if MAC else None))
         target2=loc/"longer"/"independent"/"custom-folder"
     for target in (target1,target2):
         profile=ROOT/"profiles"/target.name
-        restore(target,profile)
+        restore(target,profile,scratch_seconds)
         if target == target1:
             first_place=(target1/".pinokio-place").read_bytes()
     assert (target1/".pinokio-place").read_bytes()==first_place

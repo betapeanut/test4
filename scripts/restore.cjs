@@ -4,9 +4,9 @@ const fs = require('node:fs/promises')
 const path = require('node:path')
 const { spawn } = require('node:child_process')
 
-function run(cmd, args, env, progress) {
+function run(cmd, args, env, progress, windowsVerbatimArguments = false) {
   return new Promise((resolve, reject) => {
-    const child = spawn(cmd, args, { env, stdio: ['ignore', 'pipe', 'pipe'] })
+    const child = spawn(cmd, args, { env, windowsVerbatimArguments, stdio: ['ignore', 'pipe', 'pipe'] })
     let tail = ''
     for (const stream of [child.stdout, child.stderr]) stream.on('data', data => {
       tail = (tail + data).slice(-1800)
@@ -61,8 +61,10 @@ async function restore({ home, engine, verify, beforeCommit = () => {}, progress
     progress('Restoring the managed runtime…\n')
     const stagedPrefix = path.join(stage, 'bin/miniforge')
     if (process.platform === 'win32') {
-      const tar = path.join(process.env.SystemRoot, 'System32', 'tar.exe')
-      await run(tar, ['-xzf', path.toNamespacedPath(path.join(artifact, 'windows-home.tar.gz')), '-C', path.toNamespacedPath(stage)], env, progress)
+      progress('Installing the bundled Conda packages…\n')
+      // NSIS requires /D to be last and unquoted, including when the path has spaces.
+      await run(path.join(artifact, 'runtime.exe'), ['/S', '/InstallationType=JustMe', '/NoRegistry=1', '/KeepPkgCache=1',
+        '/D=' + stagedPrefix], env, progress, true)
       env.PATH = [stagedPrefix, path.join(stagedPrefix, 'Library/bin'), env.PATH].join(path.delimiter)
     } else {
       const installer = process.platform === 'darwin' ? 'bootstrap.sh' : 'runtime.sh'

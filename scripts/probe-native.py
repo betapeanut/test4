@@ -76,12 +76,10 @@ def install_wrapper(profile):
     print("ENGINE",version,"HOST",platform.system(),platform.release(),platform.machine(),flush=True)
     return secs
 
-def seed():
-    profile=ROOT/"source-profile"
-    SOURCE.mkdir(parents=True, exist_ok=True)
-    if (SOURCE/"bin"/"miniforge").exists(): raise ValueError("Expected a fresh seed")
-    secs=install_wrapper(profile)
-    env=env_for(SOURCE,profile)
+def scratch(home, profile):
+    home.mkdir(parents=True, exist_ok=True)
+    if (home/"bin"/"miniforge").exists(): raise ValueError("Expected a fresh home")
+    env=env_for(home,profile)
     if WIN:
         # The dev ZIP does not use Visual Studio. Keep the runner's installs out of setup.
         env.update({"ProgramFiles": str(profile), "ProgramFiles(x86)": str(profile)})
@@ -89,7 +87,12 @@ def seed():
     if sys.platform == "darwin":
         # Stock setup opens an interactive installer if Apple's tools are missing.
         run("developer-tools", [node, "-e", "require(process.env.PINOKIOD_ROOT+'/kernel/bin/xcode-tools').detectCommandLineTools().then(s=>{if(!s.valid) throw Error(s.reason)})"], env)
-    secs0 = run("scratch", [node, ENGINE/"script/install-mode.js"], env)
+    return run("scratch", [node, ENGINE/"script/install-mode.js"], env)
+
+def seed():
+    profile=ROOT/"source-profile"
+    secs=install_wrapper(profile)
+    secs0=scratch(SOURCE,profile)
     print((ROOT/"scratch.log").read_text(encoding="utf-8",errors="replace").splitlines()[-2:],flush=True)
     (ROOT/"baseline.json").write_text(json.dumps(dict(npmSeconds=secs,scratchSeconds=secs0,platform=platform.platform(),source=str(SOURCE))))
 

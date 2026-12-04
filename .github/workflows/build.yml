@@ -2,7 +2,7 @@ name: Bootstrap release
 
 on:
   push:
-    branches: [main]
+    branches: [codex/windows-constructor-verify]
 
 permissions:
   contents: read
@@ -34,11 +34,7 @@ jobs:
       fail-fast: false
       matrix:
         include:
-          - { os: macos-15,       asset: macos-arm64-home-v2, arch: arm64 }
-          - { os: macos-15-intel, asset: macos-x64-home-v2,   arch: x64 }
           - { os: windows-2022,   asset: windows-x64-home-v1 }
-          - { os: ubuntu-22.04,   asset: linux-x64-home-v1 }
-          - { os: ubuntu-24.04-arm, asset: linux-arm64-home-v1 }
     runs-on: ${{ matrix.os }}
     timeout-minutes: 90
     steps:
@@ -51,11 +47,9 @@ jobs:
 
       - name: Populate a fresh Pinokio home
         env:
-          MACOS_ARCH: ${{ matrix.arch }}
           NATIVE_PROBE_ROOT: ${{ runner.temp }}/native-probe
         run: python scripts/probe-native.py seed
       - name: Install Constructor
-        if: runner.os != 'Windows'
         uses: mamba-org/setup-micromamba@v2
         id: builder
         with:
@@ -85,15 +79,8 @@ jobs:
       fail-fast: false
       matrix:
         include:
-          - { os: macos-15,       asset: macos-arm64-home-v2, arch: arm64 }
-          - { os: macos-26,       asset: macos-arm64-home-v2, arch: arm64 }
-          - { os: macos-15-intel, asset: macos-x64-home-v2,   arch: x64 }
-          - { os: macos-26-intel, asset: macos-x64-home-v2,   arch: x64 }
           - { os: windows-2022,   asset: windows-x64-home-v1 }
           - { os: windows-2025,   asset: windows-x64-home-v1 }
-          - { os: ubuntu-22.04,   asset: linux-x64-home-v1 }
-          - { os: ubuntu-24.04,   asset: linux-x64-home-v1 }
-          - { os: ubuntu-24.04-arm, asset: linux-arm64-home-v1 }
     runs-on: ${{ matrix.os }}
     timeout-minutes: 60
     steps:
@@ -103,12 +90,6 @@ jobs:
         with: { node-version: 22 }
       - uses: actions/setup-python@v5
         with: { python-version: '3.12' }
-      - name: Install the published wrapper
-        if: runner.os != 'Windows'
-        env:
-          MACOS_ARCH: ${{ matrix.arch }}
-          NATIVE_PROBE_ROOT: ${{ runner.temp }}/native-receiver
-        run: python scripts/probe-native.py receiver
       - name: Start transfer timer
         run: node -e "require('node:fs').writeFileSync('download-start.txt', String(Date.now()))"
       - uses: actions/download-artifact@v4
@@ -118,11 +99,6 @@ jobs:
       - name: Report transfer time
         run: |
           node -e "const fs = require('node:fs'); const seconds = (Date.now() - Number(fs.readFileSync('download-start.txt'))) / 1000; fs.appendFileSync(process.env.GITHUB_STEP_SUMMARY, 'ZIP download and extraction took ' + seconds + ' seconds.\n\n'); console.log('Download and extraction (seconds)', seconds)"
-      - name: Restore into two fresh homes
-        if: runner.os != 'Windows'
-        env:
-          NATIVE_PROBE_ROOT: ${{ runner.temp }}/native-receiver
-        run: python scripts/probe-bundle.py verify
       - name: Exercise the classic Windows path limit
         if: matrix.os == 'windows-2022'
         shell: powershell
@@ -133,57 +109,3 @@ jobs:
         run: .\scripts\standard-receiver.ps1
       - name: Report setup times
         run: node -e "const fs = require('node:fs'); fs.appendFileSync(process.env.GITHUB_STEP_SUMMARY, fs.readFileSync(require('node:path').join(process.env.RUNNER_TEMP, 'native-receiver/timings.md')))"
-
-  linux-abi:
-    needs: build
-    if: ${{ !cancelled() && needs.build.result != 'skipped' }}
-    strategy:
-      fail-fast: false
-      matrix:
-        include:
-          - { os: ubuntu-22.04,     asset: linux-x64-home-v1 }
-          - { os: ubuntu-24.04-arm, asset: linux-arm64-home-v1 }
-    runs-on: ${{ matrix.os }}
-    container: almalinux:8
-    timeout-minutes: 25
-    defaults:
-      run: { shell: bash }
-    steps:
-      - name: Install tools on AlmaLinux 8
-        run: |
-          dnf -qy install tar gzip unzip git which procps-ng python3.11 gcc-toolset-13-gcc-c++ make
-          echo '/opt/rh/gcc-toolset-13/root/usr/bin' >> "$GITHUB_PATH"
-      - uses: actions/checkout@v4
-        with: { persist-credentials: false }
-      - uses: actions/setup-node@v4
-        with: { node-version: 22 }
-      - uses: actions/download-artifact@v4
-        with:
-          name: ${{ matrix.asset }}
-          path: ${{ runner.temp }}/native-receiver/asset
-      - name: Restore on glibc 2.28
-        env:
-          NATIVE_PROBE_ROOT: ${{ runner.temp }}/native-receiver
-        run: |
-          getconf GNU_LIBC_VERSION
-          python3.11 scripts/probe-native.py receiver
-          python3.11 scripts/probe-bundle.py verify
-
-  publish:
-    needs: [version, build, restore, linux-abi]
-    if: github.ref == 'refs/heads/main'
-    concurrency: release-bootstrap-${{ needs.version.outputs.version }}
-    runs-on: ubuntu-latest
-    permissions:
-      actions: read
-      contents: write
-    steps:
-      - uses: actions/checkout@v4
-        with: { persist-credentials: false }
-      - name: Publish the verified archives for this version
-        env:
-          GH_TOKEN: ${{ github.token }}
-          GH_REPO: ${{ github.repository }}
-          PINOKIONET_VERSION: ${{ needs.version.outputs.version }}
-          ENGINE: ${{ needs.version.outputs.engine }}
-        run: bash scripts/publish-native.sh
