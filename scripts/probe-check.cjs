@@ -49,6 +49,14 @@ async function main() {
   Bin.prototype.install=Bin.prototype.download=Bin.prototype.tryInstall=no
   Conda.prototype.install=Conda.prototype.preparePipSeed=no
   const live = process.argv[2] === 'live'
+  if (live && win) {
+    fs.writeFileSync(path.join(home, '.pinokio-place'), home)
+    await require(path.join(process.argv[3], 'restore.cjs')).restore({
+      home, engine, progress: text => process.stdout.write(text), verify: () => {}
+    })
+    console.log('NATIVE_RESTORE_OK diagnostic assembly', home)
+    return
+  }
   const phase = name => { if (live) console.log('NATIVE_STAGE',new Date().toISOString(),name) }
   const Server=pkg('server')
   const server=new Server({store:{store:{}},agent:'web',portal:'',newsfeed:''})

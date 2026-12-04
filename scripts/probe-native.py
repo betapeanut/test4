@@ -52,13 +52,13 @@ def run(label, cmd, env, timeout=1800, cwd=None):
     except subprocess.TimeoutExpired:
         print("TIMEOUT", label, timeout, flush=True)
         for line in log.read_text(encoding="utf-8", errors="replace").splitlines()[-45:]:
-            print(line[-650:])
+            print(ascii(line[-650:]))
         raise
     seconds = round(time.monotonic()-start, 2)
     print("FINISH", label, p.returncode, seconds, flush=True)
     if p.returncode:
         lines=log.read_text(encoding="utf-8", errors="replace").splitlines()
-        for line in lines[-45:]: print(line[-650:])
+        for line in lines[-45:]: print(ascii(line[-650:]))
         raise RuntimeError(label + " failed")
     return seconds
 

@@ -6,6 +6,7 @@ on:
 
 permissions:
   contents: read
+  actions: read
 
 jobs:
   version:
@@ -26,55 +27,8 @@ jobs:
           echo "version=$version" >> "$GITHUB_OUTPUT"
           echo "engine=$engine" >> "$GITHUB_OUTPUT"
 
-  build:
-    needs: version
-    env:
-      PINOKIONET_VERSION: ${{ needs.version.outputs.version }}
-    strategy:
-      fail-fast: false
-      matrix:
-        include:
-          - { os: windows-2022,   asset: windows-x64-home-v1 }
-    runs-on: ${{ matrix.os }}
-    timeout-minutes: 90
-    steps:
-      - uses: actions/checkout@v4
-        with: { persist-credentials: false }
-      - uses: actions/setup-node@v4
-        with: { node-version: 22 }
-      - uses: actions/setup-python@v5
-        with: { python-version: '3.12' }
-
-      - name: Populate a fresh Pinokio home
-        env:
-          NATIVE_PROBE_ROOT: ${{ runner.temp }}/native-probe
-        run: python scripts/probe-native.py seed
-      - name: Install Constructor
-        uses: mamba-org/setup-micromamba@v2
-        id: builder
-        with:
-          environment-name: builder
-          create-args: >-
-            -c conda-forge python=3.12 constructor=3.17.3 conda-standalone=26.10.0
-          init-shell: none
-          generate-run-shell: false
-      - name: Package the home
-        env:
-          NATIVE_PROBE_ROOT: ${{ runner.temp }}/native-probe
-          NATIVE_BUILDER: ${{ steps.builder.outputs.environment-path }}
-        run: python scripts/probe-bundle.py build
-      - uses: actions/upload-artifact@v4
-        with:
-          name: ${{ matrix.asset }}
-          path: ${{ runner.temp }}/native-probe/asset
-          compression-level: 0
-          if-no-files-found: error
-          overwrite: true
-          retention-days: 7
-
   restore:
-    needs: build
-    if: ${{ !cancelled() && needs.build.result != 'skipped' }}
+    needs: version
     strategy:
       fail-fast: false
       matrix:
@@ -95,6 +49,8 @@ jobs:
       - uses: actions/download-artifact@v4
         with:
           name: ${{ matrix.asset }}
+          run-id: 47399473266
+          github-token: ${{ github.token }}
           path: ${{ runner.temp }}/native-receiver/asset
       - name: Report transfer time
         run: |

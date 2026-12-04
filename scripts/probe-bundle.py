@@ -170,7 +170,6 @@ def verify():
         loc=Path(tempfile.mkdtemp(prefix="pinokio-verify-",dir=parent))
         target2=loc/"deeper"/"independent"/"on second drive"
         assert target1.drive.lower()!=target2.drive.lower(), (target1,target2)
-        scratch_seconds = base["scratch"](ROOT/"receiver-one"/"scratch", ROOT/"profiles"/"scratch")
     else:
         # On macOS /tmp aliases /private/tmp and its folders inherit the wheel group.
         loc=Path(tempfile.mkdtemp(prefix="pinokio-verify-", dir="/tmp" if MAC else None))
