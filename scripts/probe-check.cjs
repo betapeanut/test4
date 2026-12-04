@@ -27,7 +27,7 @@ function run(command,args) {
   return execFileSync(command,args,options).trim()
 }
 function canonical(p) { const value=fs.realpathSync(p);return win ? value.toLowerCase():value }
-function checkMacSnapshot(artifact, Conda) {
+function checkCondaSnapshot(artifact, Conda) {
   const lockRows = text => text.split(/\r?\n/).filter(line => line.startsWith('https://')).map(line => line.replace('#sha256:', '#')).sort()
   const actual = run(bin(prefix,'conda'), ['list','--prefix',prefix,'--no-pip','--explicit','--sha256'])
   assert.deepEqual(lockRows(actual),lockRows(fs.readFileSync(path.join(artifact,'explicit.txt'),'utf8')))
@@ -36,6 +36,7 @@ function checkMacSnapshot(artifact, Conda) {
   const config = yaml.parse(fs.readFileSync(path.join(home,'condarc'),'utf8'))
   for (const dir of ['envs','pkgs']) assert.deepEqual(config[dir+'_dirs'].map(canonical), [canonical(path.join(prefix,dir))])
   assert.equal(fs.readFileSync(path.join(prefix,'conda-meta/pinned'),'utf8'),new Conda().pinnedPackages())
+  if (win) return
   const gettext = path.join(home,'bin/homebrew/opt/gettext/bin/gettext')
   const stock = JSON.parse(fs.readFileSync(path.join(artifact,'stock.json')))
   assert.equal(fs.existsSync(gettext) ? run(gettext,['--version']).split('\n')[0] : null, stock.gettext)
@@ -78,7 +79,7 @@ async function main() {
     const start=performance.now()
     await require(path.join(process.argv[3], 'restore.cjs')).restore({
       home,engine,progress:s=>process.stdout.write(s),verify:async()=>{
-        if (process.platform === 'darwin') checkMacSnapshot(process.argv[3], Conda)
+        if (win || process.platform === 'darwin') checkCondaSnapshot(process.argv[3], Conda)
         await globalCheck()
         await server.kernel.proto.init()
         server.kernel.shell?.reset()

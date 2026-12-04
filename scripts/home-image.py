@@ -286,6 +286,9 @@ def capture(home, artifact, roots):
             has_wide = any(root in data for root in wide_roots)
             has_paths = has_wide or any(root in data for root in byte_roots)
             origin, row = packages.get(name, (None, {}))
+            if WIN and name == PREFIX + 'Library/etc/pki/ca-trust/extracted/java/cacerts':
+                # The installer regenerates this store. Keep the copy from the stock seed.
+                origin = None
             # The Windows Constructor backend installs at the staging path.
             # Keep prefix-dependent files in the overlay so they use the final path.
             if origin and not (WIN and has_paths) and not name.endswith('.pyc') and sha in (row.get('sha256'), row.get('sha256_in_prefix')):
