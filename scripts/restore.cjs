@@ -71,7 +71,7 @@ async function restore({ home, engine, verify, beforeCommit = () => {}, progress
       await run('/bin/bash', [path.join(artifact, installer), '-b', '-p', stagedPrefix], env, progress)
     }
     const python = path.join(stagedPrefix, process.platform === 'win32' ? 'python.exe' : 'bin/python')
-    await run(path.toNamespacedPath(python), ['-I', '-B', path.toNamespacedPath(path.join(artifact, 'home-image.py')),
+    await run(path.toNamespacedPath(python), ['-I', '-B', '-X', 'utf8', path.toNamespacedPath(path.join(artifact, 'home-image.py')),
       'assemble', stage, target, path.toNamespacedPath(artifact)], env, progress)
     await beforeCommit()
     const bin = path.join(target, 'bin')

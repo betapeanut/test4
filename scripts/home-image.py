@@ -392,7 +392,7 @@ def assemble(stage, final, artifact):
             if name.startswith("\\\\"):
                 name = "UNC\\" + name[2:]
             stage = Path(namespace + name)
-    installed = package_files(stage)
+    installed = {} if WIN else package_files(stage)
     records = manifest['entries']
     if WIN:
         print('Preparing the installed files…', flush=True)
@@ -413,13 +413,14 @@ def assemble(stage, final, artifact):
             if entry['content'] != 'package':
                 overlays.setdefault(entry['sha'], []).append(name)
                 continue
+            if WIN:
+                # Constructor can record a different owner for a shared Windows
+                # file. These files must match the stock bytes in the final walk.
+                hashes[name] = entry['sha']
+                continue
             origin, row = installed.get(name, (None, {}))
             if origin != entry['package'] or row.get('sha256') != entry['file_hash']:
                 raise ValueError(f'Different upstream package or file for {name}')
-            if WIN:
-                # These bytes have no paths to rewrite. Check them once after assembly.
-                hashes[name] = entry['sha']
-                continue
             if p.is_symlink() or not p.is_file():
                 raise ValueError(f'Missing Constructor file: {name}')
             data = p.read_bytes()

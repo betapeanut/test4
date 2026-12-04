@@ -55,6 +55,12 @@ jobs:
       - name: Report transfer time
         run: |
           node -e "const fs = require('node:fs'); const seconds = (Date.now() - Number(fs.readFileSync('download-start.txt'))) / 1000; fs.appendFileSync(process.env.GITHUB_STEP_SUMMARY, 'ZIP download and extraction took ' + seconds + ' seconds.\n\n'); console.log('Download and extraction (seconds)', seconds)"
+      - name: Test the revised verifier against the existing Constructor payload
+        shell: pwsh
+        run: |
+          $asset = Join-Path $env:RUNNER_TEMP 'native-receiver/asset'
+          Copy-Item scripts/home-image.py,scripts/restore.cjs $asset -Force
+          node -e "const fs=require('node:fs'); const path=require('node:path'); const a=process.argv[1]; const file=path.join(a,'digests.json'); const hashes=JSON.parse(fs.readFileSync(file)); for (const name of ['home-image.py','restore.cjs']) hashes[name]=require('node:crypto').createHash('sha256').update(fs.readFileSync(path.join(a,name))).digest('hex'); fs.writeFileSync(file,JSON.stringify(hashes));" $asset
       - name: Exercise the classic Windows path limit
         if: matrix.os == 'windows-2022'
         shell: powershell
