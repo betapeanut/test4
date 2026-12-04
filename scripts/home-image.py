@@ -468,6 +468,7 @@ def assemble(stage, final, artifact):
         raise ValueError('Incomplete home overlay')
     if WIN:
         print('Restoring file links and metadata…', flush=True)
+    deferred_links = {}
     for name, entry in records.items():
         p = stage / name
         if entry['type'] in ('link', 'junction'):
@@ -486,7 +487,13 @@ def assemble(stage, final, artifact):
             # Reuse package-cache hard links, including DLLs loaded by Python.
             if not p.is_symlink() and p.is_file() and p.samefile(original):
                 continue
-            remove(p)
+            try:
+                remove(p)
+            except PermissionError:
+                if not WIN or p.is_symlink() or not p.is_file():
+                    raise
+                deferred_links[name] = entry['to']
+                continue
             os.link(original, p)
     # A package record's installed-file hash refers to bytes at the destination.
     for p in (stage / PREFIX / 'conda-meta').glob('*.json'):
@@ -548,7 +555,7 @@ def assemble(stage, final, artifact):
         st = p.lstat()
         kind = entry['type']
         actual = 'junction' if junction(st) else KINDS[stat.S_IFMT(st.st_mode)]
-        if actual != ('file' if kind == 'hardlink' else kind) or stat.S_IMODE(st.st_mode) != entry['mode']:
+        if actual != ('file' if kind == 'hardlink' else kind) or (name not in deferred_links and stat.S_IMODE(st.st_mode) != entry['mode']):
             raise ValueError(f'{name}: expected {kind} mode {entry["mode"]:o}, found {actual} mode {stat.S_IMODE(st.st_mode):o}')
         if kind == 'file' and st.st_nlink > 1:
             inode = (st.st_dev, st.st_ino)
@@ -559,13 +566,17 @@ def assemble(stage, final, artifact):
             raise ValueError(f'Wrong extended attributes: {name}')
         if kind in ('link','junction') and os.path.normcase(os.readlink(p)) != os.path.normcase(replace(entry['to'], path_forms(mapping) if WIN else mapping)):
             raise ValueError(f'Wrong link: {name}')
-        if kind == 'hardlink' and not p.samefile(stage / entry['to']):
+        if kind == 'hardlink' and name not in deferred_links and not p.samefile(stage / entry['to']):
             raise ValueError(f'Wrong hard link: {name}')
         if kind == 'file' and digest(p.read_bytes()) != hashes[name]:
             raise ValueError(f'File changed during restore: {name}')
     if seen != records.keys():
         raise ValueError(f'Missing entries: {list(records.keys() - seen)[:10]}')
-    print(f'Verified all {len(seen)} home entries', flush=True)
+    if deferred_links:
+        (stage.parent / 'deferred-links.json').write_text(json.dumps(deferred_links))
+        print(f'Checked {len(seen)} home entries. Finishing {len(deferred_links)} links after Python exits.', flush=True)
+    else:
+        print(f'Verified all {len(seen)} home entries', flush=True)
 
 
 if __name__ == '__main__':

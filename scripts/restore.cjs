@@ -73,6 +73,15 @@ async function restore({ home, engine, verify, beforeCommit = () => {}, progress
     const python = path.join(stagedPrefix, process.platform === 'win32' ? 'python.exe' : 'bin/python')
     await run(path.toNamespacedPath(python), ['-I', '-B', '-X', 'utf8', path.toNamespacedPath(path.join(artifact, 'home-image.py')),
       'assemble', stage, target, path.toNamespacedPath(artifact)], env, progress)
+    const deferred = path.join(work, 'deferred-links.json')
+    if (process.platform === 'win32' && await stat(deferred)) {
+      const links = JSON.parse(await fs.readFile(deferred, 'utf8'))
+      for (const [name, original] of Object.entries(links)) {
+        const file = path.join(stage, name)
+        await fs.unlink(file)
+        await fs.link(path.join(stage, original), file)
+      }
+    }
     await beforeCommit()
     const bin = path.join(target, 'bin')
     const oldBin = await stat(bin)
