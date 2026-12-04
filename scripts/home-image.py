@@ -330,14 +330,17 @@ def capture(home, artifact, roots):
 
 def remove(p):
     try:
-        mode = p.lstat().st_mode
+        st = p.lstat()
     except FileNotFoundError:
         return
-    if junction(p.lstat()):
+    mode = st.st_mode
+    if junction(st):
         os.rmdir(p)
     elif stat.S_ISDIR(mode):
         shutil.rmtree(p)
     else:
+        if WIN and stat.S_ISREG(mode) and not mode & stat.S_IWRITE:
+            p.chmod(mode | stat.S_IWRITE)
         p.unlink()
 
 
@@ -443,8 +446,15 @@ def assemble(stage, final, artifact):
                 entry = records[name]
                 kind = entry['content']
                 data = rewrite(source, kind, mapping) if kind in ('text', 'json', 'pyc', 'msgpack', 'launcher', 'utf16') else source
-                remove(p)
-                p.write_bytes(data)
+                try:
+                    remove(p)
+                except PermissionError:
+                    # A DLL loaded by the staged interpreter cannot be unlinked.
+                    # It can be kept if it already contains the expected bytes.
+                    if not WIN or kind != 'blob' or p.is_symlink() or p.read_bytes() != data:
+                        raise
+                else:
+                    p.write_bytes(data)
                 if kind == 'uv-launcher':
                     relocate_uv_launcher(p, mapping)
                     data = p.read_bytes()
