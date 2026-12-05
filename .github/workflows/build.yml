@@ -55,13 +55,13 @@ jobs:
           NATIVE_PROBE_ROOT: ${{ runner.temp }}/native-probe
         run: python scripts/probe-native.py seed
       - name: Install Constructor
-        if: runner.os != 'Windows'
         uses: mamba-org/setup-micromamba@v2
         id: builder
         with:
           environment-name: builder
           create-args: >-
-            -c conda-forge python=3.12 constructor=3.17.3 conda-standalone=26.10.0 micromamba=2.10.0=0
+            -c conda-forge python=3.12 constructor=3.17.3 conda-standalone=26.10.0
+            ${{ runner.os != 'Windows' && 'micromamba=2.10.0=0' || '' }}
           init-shell: none
           generate-run-shell: false
       - name: Package the home

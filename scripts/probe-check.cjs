@@ -11,6 +11,7 @@ const prefix = path.join(home, 'bin', 'miniforge')
 const helper = path.join(home, 'bin', 'py', 'env')
 const pathDirs = win ? [prefix, path.join(prefix,'Library','bin'), path.join(prefix,'Library','mingw64','bin'), path.join(prefix,'Scripts'), path.join(prefix,'condabin')] : [path.join(prefix,'bin')]
 const shellEnv = {...process.env, PATH:[...pathDirs,process.env.PATH].join(path.delimiter), NO_COLOR:'1'}
+if (win) shellEnv.BLUEFAIRY_HOME = path.join(home, 'bin/bluefairy')
 function checkedPath(values) {
   const resolved = values.find(v=>fs.existsSync(v))
   if (!resolved) throw Error('Missing tool: '+values.join(', '))
@@ -22,32 +23,41 @@ function bin(root, name) {
 function run(command,args) {
   const options={env:shellEnv,encoding:'utf8',timeout:60000,maxBuffer:8*1024*1024,stdio:['ignore','pipe','pipe']}
   if (win && /\.cmd$/i.test(command)) {
-    return execFileSync(process.env.ComSpec||'cmd.exe',['/d','/c',command,...args],options).trim()
+    return execFileSync(process.env.ComSpec||'cmd.exe',['/d','/s','/c',`""${command}" ${args.join(' ')}"`],
+      {...options,windowsVerbatimArguments:true}).trim()
   }
   return execFileSync(command,args,options).trim()
 }
 function canonical(p) { const value=fs.realpathSync(p);return win ? value.toLowerCase():value }
-function checkMacSnapshot(artifact, Conda) {
+function checkCondaSnapshot(artifact, Conda, scratch) {
   const lockRows = text => text.split(/\r?\n/).filter(line => line.startsWith('https://')).map(line => line.replace('#sha256:', '#')).sort()
   const actual = run(bin(prefix,'conda'), ['list','--prefix',prefix,'--no-pip','--explicit','--sha256'])
-  assert.deepEqual(lockRows(actual),lockRows(fs.readFileSync(path.join(artifact,'explicit.txt'),'utf8')))
+  const packages = lockRows(actual)
+  const expected = lockRows(fs.readFileSync(path.join(artifact,'explicit.txt'),'utf8'))
+  if (!scratch) assert.deepEqual(packages,expected)
+  if (win) console.log('CONDA_PACKAGES', JSON.stringify({count:packages.length,exactPackageSet:JSON.stringify(packages)===JSON.stringify(expected)}))
   assert.equal(canonical(path.join(home,'bin/miniconda')),canonical(prefix))
   const yaml = require(require.resolve('yaml', {paths:[engine]}))
   const config = yaml.parse(fs.readFileSync(path.join(home,'condarc'),'utf8'))
   for (const dir of ['envs','pkgs']) assert.deepEqual(config[dir+'_dirs'].map(canonical), [canonical(path.join(prefix,dir))])
   assert.equal(fs.readFileSync(path.join(prefix,'conda-meta/pinned'),'utf8'),new Conda().pinnedPackages())
-  const gettext = path.join(home,'bin/homebrew/opt/gettext/bin/gettext')
-  const stock = JSON.parse(fs.readFileSync(path.join(artifact,'stock.json')))
-  assert.equal(fs.existsSync(gettext) ? run(gettext,['--version']).split('\n')[0] : null, stock.gettext)
+  if (process.platform === 'darwin') {
+    const gettext = path.join(home,'bin/homebrew/opt/gettext/bin/gettext')
+    const stock = JSON.parse(fs.readFileSync(path.join(artifact,'stock.json')))
+    assert.equal(fs.existsSync(gettext) ? run(gettext,['--version']).split('\n')[0] : null, stock.gettext)
+  }
 }
 async function main() {
   const pkg = type=>require(path.join(engine,type))
   let installerCalled = false
   const no=()=>{installerCalled = true; throw Error('Unexpected package installation during verification')}
   const Bin=pkg('kernel/bin'), Conda=pkg('kernel/bin/conda')
-  Bin.prototype.install=Bin.prototype.download=Bin.prototype.tryInstall=no
-  Conda.prototype.install=Conda.prototype.preparePipSeed=no
-  const live = process.argv[2] === 'live'
+  const scratch = process.argv[2] === 'scratch'
+  if (!scratch) {
+    Bin.prototype.install=Bin.prototype.download=Bin.prototype.tryInstall=no
+    Conda.prototype.install=Conda.prototype.preparePipSeed=no
+  }
+  const live = scratch || process.argv[2] === 'live'
   const phase = name => { if (live) console.log('NATIVE_STAGE',new Date().toISOString(),name) }
   const Server=pkg('server')
   const server=new Server({store:{store:{}},agent:'web',portal:'',newsfeed:''})
@@ -74,16 +84,22 @@ async function main() {
     assert.equal(pkg('kernel/home_version').read(home),pkg('package.json').version)
     new (pkg('kernel/grid'))().ensure(home)
     const mark=fs.readFileSync(identity)
-    phase('restoring selected folder')
+    phase('setting up the selected folder')
     const start=performance.now()
-    await require(path.join(process.argv[3], 'restore.cjs')).restore({
-      home,engine,progress:s=>process.stdout.write(s),verify:async()=>{
-        if (process.platform === 'darwin') checkMacSnapshot(process.argv[3], Conda)
-        await globalCheck()
-        await server.kernel.proto.init()
-        server.kernel.shell?.reset()
-      }
-    })
+    const ready = async () => {
+      if (!win) checkCondaSnapshot(process.argv[3], Conda, scratch)
+      await globalCheck()
+      await server.kernel.proto.init()
+      server.kernel.shell?.reset()
+    }
+    if (scratch) {
+      await server.kernel.bin.install({params:{setup:'scratch',mode:'dev',home}}, message => {
+        if (message?.raw) process.stdout.write(message.raw)
+      })
+      await ready()
+    } else {
+      await require(path.join(process.argv[3], 'restore.cjs')).restore({home,engine,progress:s=>process.stdout.write(s),verify:ready})
+    }
     elapsed=(performance.now()-start)/1000
     assert.deepEqual(fs.readFileSync(identity),mark)
   } else {
@@ -91,6 +107,7 @@ async function main() {
   }
   const smokeStart=performance.now()
   phase('running relocated tools')
+  if (live && win) checkCondaSnapshot(process.argv[3], Conda, scratch)
   assert.equal(canonical(path.join(home,'bin','miniconda')),canonical(prefix))
   const python=bin(prefix,'python')
   const info=JSON.parse(run(python,['-I','-c','import sys,ssl,sqlite3,pip,json; assert ssl.create_default_context().get_ca_certs(); print(json.dumps([sys.prefix,ssl.OPENSSL_VERSION,sqlite3.sqlite_version,pip.__version__]))']))
@@ -108,6 +125,10 @@ async function main() {
   phase('running npm CLIs')
   const cliDir=path.join(home,win?'bin/npm':'bin/npm/bin')
   for (const [name,flag] of [['bluefairy','--version'],['pterm','--help']]) run(path.join(cliDir,name+(win?'.cmd':'')),[flag])
+  if (win) {
+    assert.equal(canonical(JSON.parse(run(bin(helper,'python'),['-I','-c','import sys,json;print(json.dumps(sys.base_prefix))']))),canonical(prefix))
+    assert.match(run(path.join(home,'bin/bluefairy/shims/npm.cmd'),['--version']), /^\d+\.\d+\.\d+/)
+  }
   if (process.platform === 'darwin') {
     assert.equal(run(bin(prefix,'openssl'),['version','-d']), 'OPENSSLDIR: "'+prefix+'/ssl"')
     for (const [name,flag] of [['git-lfs','version'],['gh','--version'],['pnpm','--version'],['hf','--help'],['tmux','-V'],['7z','i']]) run(bin(prefix,name),[flag])
@@ -123,6 +144,8 @@ async function main() {
   if (live) {
     const {scratchSeconds} = JSON.parse(fs.readFileSync(path.join(process.argv[3],'stock.json')))
     console.log('MEASURE', JSON.stringify({target:home, scratchSeconds, restoreAndDevSeconds:elapsed,
+      smokeSeconds:(performance.now()-smokeStart)/1000}))
+    if (win) console.log('BENCHMARK', JSON.stringify({method:scratch?'scratch':'constructor',home,setupSeconds:elapsed,
       smokeSeconds:(performance.now()-smokeStart)/1000}))
   }
   console.log('NATIVE_RESTORE_OK', JSON.stringify({platform:process.platform,arch:process.arch,home,requirements:status.requirements.filter(r=>r.relevant).map(r=>r.name),python:info.slice(1)}))
