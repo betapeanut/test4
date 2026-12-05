@@ -9,6 +9,7 @@ import runpy
 import shutil
 import subprocess
 import sys
+import tarfile
 import tempfile
 
 base = runpy.run_path(str(Path(__file__).with_name("probe-native.py")))
@@ -17,7 +18,7 @@ WIN, env_for, run = (base[k] for k in ("WIN","env_for","run"))
 SCRIPTS=Path(__file__).resolve().parent
 ART=ROOT/"asset"
 MAC = sys.platform == "darwin"
-INSTALLER = ART / {"darwin":"bootstrap.sh", "win32":"windows-home.tar.gz", "linux":"runtime.sh"}[sys.platform]
+INSTALLER = ART / {"darwin":"bootstrap.sh", "win32":"runtime.exe", "linux":"runtime.sh"}[sys.platform]
 
 def python_at(prefix):
     return prefix/("python.exe" if WIN else "bin/python")
@@ -31,8 +32,15 @@ def env_at(home,profile,offline=False):
     return env
 
 def sums():
-    names=["home.json.gz","home.tar.gz",INSTALLER.name,"home-image.py","restore.cjs","explicit.txt","stock.json"]
-    return {n: hashlib.file_digest((ART/n).open("rb"),"sha256").hexdigest() for n in names}
+    names=[INSTALLER.name,"restore.cjs","explicit.txt","stock.json","tools.tar.gz","helper.txt",
+           *(p.relative_to(ART).as_posix() for p in sorted((ART/"wheels").glob("*.whl")))]
+    if MAC:
+        names += ["brew-paths.json", "brew-paths.py"]
+    hashes = {}
+    for name in names:
+        with (ART/name).open("rb") as f:
+            hashes[name] = hashlib.file_digest(f,"sha256").hexdigest()
+    return hashes
 
 def build_runtime(lock, env):
     recipe = ROOT / "recipe"
@@ -40,10 +48,12 @@ def build_runtime(lock, env):
     requested=json.loads(subprocess.check_output([str(python_at(PREFIX)),"-I","-B","-c","from conda.history import History;import sys,json;print(json.dumps(sorted(map(str,History(sys.prefix).get_requested_specs_map().values()))))"],env=env,text=True))
     assert requested
     shutil.copy2(PREFIX/"conda-meta/pinned",recipe/"pinned")
-    conf=dict(name="Bootstrap",version=base["REQUESTED"],installer_type="sh",installer_filename=INSTALLER.name,
+    conf=dict(name="Bootstrap",version=base["REQUESTED"],installer_type="exe" if WIN else "sh",installer_filename=INSTALLER.name,
               channels=["conda-forge"],condarc={"channels":["conda-forge"]},environment_file=str(lock),
               user_requested_specs=requested,extra_files=[{"pinned":"conda-meta/pinned"}],initialize_conda=False,register_envs=False)
-    if not MAC:
+    if WIN:
+        conf.update(register_python=False, keep_pkgs=True, menu_packages=[], check_path_spaces=False)
+    elif not MAC:
         requirements=[]
         capacities=[]
         for record in (PREFIX/"conda-meta").glob("*.json"):
@@ -60,6 +70,12 @@ def build_runtime(lock, env):
             raise RuntimeError("These packages require a newer glibc than the Linux bootstrap supports")
         if requirements: conf["virtual_specs"]=["__glibc>="+".".join(map(str,max(requirements)))]
     builder = Path(os.environ["NATIVE_BUILDER"])
+    if WIN:
+        (recipe/"construct.yaml").write_text(json.dumps(conf))
+        buildenv = dict(env, CONDA_EXE=str(PREFIX/"Scripts/conda.exe"))
+        buildenv["PATH"] = os.pathsep.join([str(builder/"Library/bin"), str(builder/"Scripts"), str(builder), env["PATH"]])
+        run("constructor", [builder/"Scripts/constructor.exe", "--output-dir", ART, recipe], buildenv)
+        return
     ctor, micro = builder/"bin/constructor", builder/"bin/micromamba"
     record, = (builder/"conda-meta").glob("micromamba-[0-9]*.json")
     notices = Path(json.loads(record.read_bytes())["link"]["source"])/"info/licenses"
@@ -72,6 +88,29 @@ def build_runtime(lock, env):
     buildenv=dict(env,CONDA_EXE=str(PREFIX/"bin/conda"))
     buildenv["PATH"]=str(builder/"bin")+os.pathsep+os.environ["PATH"]
     run("constructor",[ctor,"--conda-exe",micro,"--output-dir",ART,recipe],buildenv)
+
+def package_tools(env):
+    seed = json.loads((ENGINE/"system/pip_seed.json").read_bytes())
+    wheel = "bin/" + seed["filename"]
+    with (SOURCE/wheel).open("rb") as f:
+        if hashlib.file_digest(f,"sha256").hexdigest() != seed["sha256"]:
+            raise RuntimeError("Cached pip seed differs from the published engine")
+    helper = SOURCE/"bin/py/env"/("Scripts/python.exe" if WIN else "bin/python")
+    lock = ART/"helper.txt"
+    lock.write_bytes(subprocess.check_output([helper,"-I","-m","pip","freeze"],env=env))
+    run("helper-wheels",[python_at(PREFIX),"-I","-m","pip","--isolated","download","--only-binary=:all:",
+        "--no-deps","-r",lock,"-d",ART/"wheels"],dict(env,PIP_CONFIG_FILE=os.devnull),timeout=180)
+    names = [wheel, "bin/npm", "bin/py", "prototype"]
+    if MAC:
+        shutil.copy2(SCRIPTS/"brew-paths.py", ART/"brew-paths.py")
+        run("brew-paths", [python_at(PREFIX), "-I", ART/"brew-paths.py", "capture", SOURCE, ART/"brew-paths.json"], env)
+        # macOS tar preserves attributes and signatures on the bundled Brew files.
+        run("tools", ["/usr/bin/tar", "-czf", ART/"tools.tar.gz", "--exclude", "bin/py/env",
+                      "-C", SOURCE, *names, "bin/homebrew"], env)
+        return
+    with tarfile.open(ART/"tools.tar.gz","w:gz",compresslevel=3) as archive:
+        for name in names:
+            archive.add(SOURCE/name, name, filter=lambda entry: None if entry.name == "bin/py/env" else entry)
 
 def build():
     ART.mkdir(exist_ok=True)
@@ -92,19 +131,15 @@ def build():
     lock=ART/"explicit.txt"
     lock.write_text("@EXPLICIT\n"+"\n".join(rows)+"\n")
     print("LOCK",len(rows),"packages",flush=True)
-    stock = {"scratchSeconds":json.loads((ROOT/"baseline.json").read_bytes())["scratchSeconds"]}
+    stock = {"engine":env["PINOKIOD_VERSION"],
+             "scratchSeconds":json.loads((ROOT/"baseline.json").read_bytes())["scratchSeconds"]}
     if MAC:
         # Compare the restore with this architecture's actual stock installation.
         gettext = SOURCE/"bin/homebrew/opt/gettext/bin/gettext"
         stock["gettext"] = subprocess.check_output([gettext, "--version"],env=env,text=True).splitlines()[0] if gettext.exists() else None
-        seed = json.loads((ENGINE/"system/pip_seed.json").read_bytes())
-        if hashlib.sha256((PREFIX.parent/seed["filename"]).read_bytes()).hexdigest() != seed["sha256"]:
-            raise RuntimeError("Cached pip seed differs from the published engine")
     (ART/"stock.json").write_text(json.dumps(stock))
-    if not WIN:
-        build_runtime(lock,env)
-    shutil.copy2(SCRIPTS/"home-image.py",ART/"home-image.py")
-    run("capture",[python_at(PREFIX),"-I","-B",ART/"home-image.py","capture",SOURCE,ART,ROOT/"source-profile",ROOT/"source-profile/tmp"],env)
+    build_runtime(lock,env)
+    package_tools(env)
     shutil.copy2(SCRIPTS/"restore.cjs",ART/"restore.cjs")
     hashes=sums()
     (ART/"digests.json").write_text(json.dumps(hashes,indent=2))
@@ -156,8 +191,8 @@ def verify():
     if WIN:
         parent=Path(os.environ["SystemDrive"]+os.sep)/"Users"/"Public"
         parent=Path(os.environ.get("NATIVE_SECOND_DRIVE_ROOT",parent))
-        loc=Path(tempfile.mkdtemp(prefix="pinokio-verify-",dir=parent))
-        target2=loc/"deeper"/"independent"/"on-second-drive"
+        # The Windows 2022 receiver deliberately has the classic path limit enabled.
+        target2=Path(tempfile.mkdtemp(prefix="home-",dir=parent))/"second"
         assert target1.drive.lower()!=target2.drive.lower(), (target1,target2)
     else:
         # On macOS /tmp aliases /private/tmp and its folders inherit the wheel group.
