@@ -37,6 +37,7 @@ async function installWindows({ target, artifact, stage, engine, env, progress }
   await runPipSeedRepair(prefix, wheel)
   await run(python, ['-I', '-m', 'pip', '--isolated', 'install', '--no-index', wheel], runtimeEnv, progress)
   await fs.copyFile(python, path.join(prefix, 'python3.exe'))
+  await fs.mkdir(path.join(prefix, 'envs'), { recursive: true })
   const conda = new Conda()
   conda.kernel = {
     platform: 'win32', homedir: target, path: name => path.join(name === 'condarc' ? stage : target, name),

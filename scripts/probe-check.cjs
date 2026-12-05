@@ -23,7 +23,8 @@ function bin(root, name) {
 function run(command,args) {
   const options={env:shellEnv,encoding:'utf8',timeout:60000,maxBuffer:8*1024*1024,stdio:['ignore','pipe','pipe']}
   if (win && /\.cmd$/i.test(command)) {
-    return execFileSync(process.env.ComSpec||'cmd.exe',['/d','/c',command,...args],options).trim()
+    return execFileSync(process.env.ComSpec||'cmd.exe',['/d','/s','/c',`""${command}" ${args.join(' ')}"`],
+      {...options,windowsVerbatimArguments:true}).trim()
   }
   return execFileSync(command,args,options).trim()
 }
