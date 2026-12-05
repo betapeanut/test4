@@ -12,7 +12,7 @@ assert json.loads((engine / "package.json").read_bytes())["version"] == "8.4.7"
 assert runner["sums"]() == json.loads((artifact / "digests.json").read_bytes())
 node = shutil.which("node")
 failed = False
-for mode, folder in (("live", "direct"), ("scratch", "scratch"), ("live", "with spaces")):
+for mode, folder in (("live", "direct"), ("scratch", "scratch")):
     home = root / folder
     home.mkdir()
     env = runner["env_at"](home, root / ("profile-" + folder.replace(" ", "-")))

@@ -1,7 +1,6 @@
-"""Build and restore the complete managed Pinokio home at its selected location."""
+"""Build and restore managed Pinokio homes on macOS and Linux."""
 import base64
 import ctypes
-from contextlib import ExitStack
 import gzip
 import hashlib
 import io
@@ -28,22 +27,15 @@ KINDS = {stat.S_IFREG: 'file', stat.S_IFDIR: 'dir', stat.S_IFLNK: 'link'}
 
 # Darwin exposes extended attributes through these libc calls, including on links.
 MAC = sys.platform == 'darwin'
-WIN = os.name == 'nt'
 libc = ctypes.CDLL(None, use_errno=True) if MAC else None
 
 def target_name():
     arch = {'x86_64': 'x64', 'amd64': 'x64', 'arm64': 'arm64', 'aarch64': 'arm64'}[platform.machine().lower()]
     return sys.platform + '-' + arch
 
-def junction(st):
-    return WIN and getattr(st, 'st_reparse_tag', 0) == 0xA0000003
-
 def path_forms(mapping):
     result = dict(mapping)
     for old, new in mapping.items():
-        if WIN:
-            result[old.replace(chr(92), '/')] = new.replace(chr(92), '/')
-            result[json.dumps(old)[1:-1]] = json.dumps(new, ensure_ascii=False)[1:-1]
         if os.path.isabs(old):
             result[Path(old).as_uri()] = Path(new).as_uri()
     return result
@@ -60,8 +52,6 @@ NOFOLLOW = 1
 
 
 def attributes(file):
-    if WIN:
-        return {}, False
     if not MAC:
         return {key: base64.b64encode(os.getxattr(file, key, follow_symlinks=False)).decode('ascii')
                 for key in os.listxattr(file, follow_symlinks=False)}, False
@@ -97,7 +87,7 @@ def digest(data):
 def tree(root):
     for folder, dirs, files in os.walk(root):
         names = sorted(dirs + files)
-        dirs[:] = sorted(n for n in dirs if not junction(Path(folder, n).lstat()))
+        dirs.sort()
         for name in names:
             p = Path(folder, name)
             yield p.relative_to(root).as_posix(), p
@@ -126,15 +116,6 @@ def transform(value, mapping):
 
 
 def rewrite(data, kind, mapping):
-    if WIN:
-        mapping = path_forms(mapping)
-    if kind == 'utf16':
-        return replace(data.decode('utf-16-le'), mapping).encode('utf-16-le')
-    if kind == 'launcher':
-        from conda.core.portability import replace_pyzzer_entry_point_shebang
-        for old, new in mapping.items():
-            data = replace_pyzzer_entry_point_shebang(data, old.encode(), new)
-        return data
     if kind == 'pyc':
         code = marshal.loads(data[16:])
         return data[:16] + marshal.dumps(transform(code, mapping))
@@ -142,8 +123,6 @@ def rewrite(data, kind, mapping):
         import msgpack
         value = msgpack.unpackb(data, raw=False, strict_map_key=False)
         return msgpack.packb(transform(value, mapping), use_bin_type=True)
-    if WIN:
-        return replace(data, mapping)
     uris = {Path(old).as_uri(): Path(new).as_uri() for old, new in mapping.items()}
     if kind == 'json':
         mapping = {json.dumps(old)[1:-1]: json.dumps(new, ensure_ascii=False)[1:-1] for old, new in mapping.items()}
@@ -187,87 +166,17 @@ def relocate_macho(file, mapping):
     subprocess.run(['/usr/bin/codesign', '--verify', file], check=True, stderr=subprocess.PIPE)
 
 
-def relocate_uv_launcher(file, mapping):
-    # uv 0.13 stores its interpreter and zipped entry point as named Windows resources.
-    import zipfile
-    k = ctypes.WinDLL('kernel32', use_last_error=True)
-    handle, wide, word, dword = ctypes.c_void_p, ctypes.c_wchar_p, ctypes.c_ushort, ctypes.c_uint32
-    def api(name, result, *args):
-        fn = getattr(k, name)
-        fn.restype, fn.argtypes = result, args
-        return fn
-    def need(value):
-        if not value: raise ctypes.WinError(ctypes.get_last_error())
-        return value
-    mod = need(api('LoadLibraryExW', handle, wide, handle, dword)(str(file), None, 2))
-    changes = {}
-    originals = {}
-    forms = path_forms(mapping)
-    try:
-        for field in ('UV_PYTHON_PATH', 'UV_SCRIPT_DATA'):
-            res = api('FindResourceW', handle, handle, wide, handle)(mod, field, 10)
-            if not res and field == 'UV_SCRIPT_DATA': continue
-            need(res)
-            size = api('SizeofResource', dword, handle, handle)(mod, res)
-            data = need(api('LoadResource', handle, handle, handle)(mod, res))
-            value = ctypes.string_at(need(api('LockResource', handle, handle)(data)), size)
-            originals[field] = value
-            if field == 'UV_PYTHON_PATH':
-                changes[field] = replace(value.decode('utf8'), forms).encode('utf8')
-            else:
-                result = io.BytesIO()
-                with zipfile.ZipFile(io.BytesIO(value)) as src, zipfile.ZipFile(result, 'w') as dst:
-                    for item in src.infolist():
-                        entry = src.read(item)
-                        if item.filename == '__main__.py':
-                            entry = replace(entry.decode('utf8'), forms).encode('utf8')
-                        dst.writestr(item, entry)
-                changes[field] = result.getvalue()
-    finally:
-        need(api('FreeLibrary', ctypes.c_int, handle)(mod))
-    # uv's producer puts these resources in a separate .pedata section.
-    # Windows can move its resource directory while retaining the old section.
-    # Clear the two old values first, including the ZIP that Python might open
-    # by scanning from the end of the executable. Keep every other resource.
-    image = file.read_bytes()
-    for value in sorted(originals.values(), key=len, reverse=True):
-        if not value or image.count(value) != 1:
-            raise ValueError(f'Cannot identify the uv resource in {file}')
-        image = image.replace(value, bytes(len(value)), 1)
-    file.write_bytes(image)
-    h = need(api('BeginUpdateResourceW', handle, wide, ctypes.c_int)(str(file), 0))
-    end = api('EndUpdateResourceW', ctypes.c_int, handle, ctypes.c_int)
-    try:
-        for field, value in changes.items():
-            buf = ctypes.create_string_buffer(value)
-            need(api('UpdateResourceW', ctypes.c_int, handle, handle, wide, word, handle, dword)(h, 10, field, 0, buf, len(value)))
-    except BaseException:
-        end(h, 1)
-        raise
-    need(end(h, 0))
-    if 'UV_SCRIPT_DATA' in changes:
-        with zipfile.ZipFile(file) as launcher, zipfile.ZipFile(io.BytesIO(changes['UV_SCRIPT_DATA'])) as expected:
-            if launcher.read('__main__.py') != expected.read('__main__.py'):
-                raise ValueError(f'Python cannot read the relocated uv script in {file}')
-
-
 def capture(home, artifact, roots):
     if json.loads((home / 'key.json').read_bytes()) != {} or any((home / 'api').iterdir()):
         raise ValueError('Expected an isolated, unused seed home')
     forms = path_forms({v: v for v in roots.values()})
     byte_roots = [os.fsencode(p) for p in forms]
-    wide_roots = [p.encode('utf-16-le') for p in forms] if WIN else []
-    packages = {} if WIN else package_files(home)
+    packages = package_files(home)
     records, inodes, blobs = {}, {}, set()
-    with ExitStack() as stack:
-        archive = stack.enter_context(tarfile.open(artifact / OVERLAY, 'w:gz', compresslevel=3))
-        if WIN:
-            # A fresh Windows prefix runs from its own directory. Store the exact
-            # installed bytes, including pip's changes and duplicate-file topology.
-            base = stack.enter_context(tarfile.open(artifact / 'windows-home.tar.gz', 'w:gz', compresslevel=3))
+    with tarfile.open(artifact / OVERLAY, 'w:gz', compresslevel=3) as archive:
         for name, p in tree(home):
             st = p.lstat()
-            kind = 'junction' if junction(st) else KINDS[stat.S_IFMT(st.st_mode)]
+            kind = KINDS[stat.S_IFMT(st.st_mode)]
             entry = records[name] = {'type': kind, 'mode': stat.S_IMODE(st.st_mode),
                                      'mtime': st.st_mtime_ns}
             attrs, signed = attributes(p)
@@ -276,32 +185,19 @@ def capture(home, artifact, roots):
                     raise ValueError(f'Build path in extended attribute: {name}')
                 entry['attributes'] = attrs
             if signed: entry['signed'] = True
-            if kind in ('link', 'junction'):
+            if kind == 'link':
                 entry['to'] = os.readlink(p)
-                if WIN: entry['directory'] = bool(st.st_file_attributes & stat.FILE_ATTRIBUTE_DIRECTORY)
             if kind != 'file':
                 continue
             key = st.st_dev, st.st_ino
             if st.st_nlink > 1 and key in inodes:
                 entry.update(type='hardlink', to=inodes[key])
-                if WIN and records[inodes[key]].get('content') == 'native':
-                    item = tarfile.TarInfo(name)
-                    item.type = tarfile.LNKTYPE
-                    item.linkname = inodes[key]
-                    base.addfile(item)
                 continue
             if st.st_nlink > 1:
                 inodes[key] = name
             data = p.read_bytes()
             sha = entry['sha'] = digest(data)
-            has_wide = any(root in data for root in wide_roots)
-            has_paths = has_wide or any(root in data for root in byte_roots)
-            if WIN and not has_paths:
-                entry['content'] = 'native'
-                item = tarfile.TarInfo(name)
-                item.size, item.mode = len(data), 0o755
-                base.addfile(item, io.BytesIO(data))
-                continue
+            has_paths = any(root in data for root in byte_roots)
             origin, row = packages.get(name, (None, {}))
             if origin and not name.endswith('.pyc') and sha in (row.get('sha256'), row.get('sha256_in_prefix')):
                 entry['content'] = 'package'
@@ -316,12 +212,6 @@ def capture(home, artifact, roots):
                     content = 'msgpack'
                 elif MAC and data[:4] in MACH:
                     content = 'macho'
-                elif WIN and data.startswith(b'MZ') and 'UV_PYTHON_PATH'.encode('utf-16-le') in data:
-                    content = 'uv-launcher'
-                elif WIN and data.startswith(b'MZ') and b'PK\x05\x06' in data and b'#!' in data:
-                    content = 'launcher'
-                elif has_wide and data.startswith((b'\xff\xfe', b'\xfe\xff')):
-                    content = 'utf16'
                 elif b'\x00' not in data or name.startswith('bin/homebrew/cache/tool-selection/'):
                     content = 'json' if name.endswith('.json') else 'text'
                 else:
@@ -345,33 +235,10 @@ def remove(p):
         mode = p.lstat().st_mode
     except FileNotFoundError:
         return
-    if junction(p.lstat()):
-        os.rmdir(p)
-    elif stat.S_ISDIR(mode):
+    if stat.S_ISDIR(mode):
         shutil.rmtree(p)
     else:
         p.unlink()
-
-
-def windows_link_time(file, ns):
-    # Python 3.10 on Windows cannot use os.utime(..., follow_symlinks=False).
-    # Open the junction itself; its final target is intentionally still absent.
-    from ctypes import wintypes as w
-    dll = ctypes.WinDLL('kernel32', use_last_error=True)
-    dll.CreateFileW.argtypes = (w.LPCWSTR, w.DWORD, w.DWORD, w.LPVOID, w.DWORD, w.DWORD, w.HANDLE)
-    dll.CreateFileW.restype = w.HANDLE
-    dll.SetFileTime.argtypes = (w.HANDLE,) + (ctypes.POINTER(w.FILETIME),) * 3
-    dll.CloseHandle.argtypes = (w.HANDLE,)
-    handle = dll.CreateFileW(str(file), 0x100, 7, None, 3, 0x02200000, None)
-    if handle == ctypes.c_void_p(-1).value:
-        raise ctypes.WinError(ctypes.get_last_error())
-    ticks = ns // 100 + 116444736000000000
-    stamp = ctypes.byref(w.FILETIME(ticks & 0xffffffff, ticks >> 32))
-    try:
-        if not dll.SetFileTime(handle, None, stamp, stamp):
-            raise ctypes.WinError(ctypes.get_last_error())
-    finally:
-        dll.CloseHandle(handle)
 
 
 def manifest_at(artifact):
@@ -393,18 +260,8 @@ def assemble(stage, final, artifact):
     old_roots = [p for p, new in forms.items() if p != new and not any(p in v for v in forms.values())]
     if stage != final:
         old_roots.extend(path_forms({str(stage):str(final)}))
-    stale = [os.fsencode(p) for p in old_roots] + ([p.encode('utf-16-le') for p in old_roots] if WIN else [])
-    if WIN:
-        # The temporary directory makes paths longer than the user's final
-        # installation. Use extended Win32 paths for private filesystem I/O,
-        # even when the machine's long-path policy is off.
-        namespace = "\\\\?\\"
-        name = str(stage)
-        if not name.startswith(namespace):
-            if name.startswith("\\\\"):
-                name = "UNC\\" + name[2:]
-            stage = Path(namespace + name)
-    installed = {} if WIN else package_files(stage)
+    stale = [os.fsencode(p) for p in old_roots]
+    installed = package_files(stage)
     records = manifest['entries']
     # Assemble authenticated overlay bytes straight into the staging tree. A
     # separate blob directory would write and reopen tens of thousands of files.
@@ -420,13 +277,6 @@ def assemble(stage, final, artifact):
                 remove(p)
             p.mkdir(exist_ok=True)
         elif entry['type'] == 'file':
-            if entry['content'] == 'native':
-                # The Windows archive already contains these exact bytes. Verify
-                # them in the final tree walk, after all hard links are in place.
-                if not stat.S_ISREG(p.lstat().st_mode):
-                    raise ValueError(f'Expected a regular file in the native archive: {name}')
-                hashes[name] = entry['sha']
-                continue
             if entry['content'] != 'package':
                 overlays.setdefault(entry['sha'], []).append(name)
                 continue
@@ -452,12 +302,9 @@ def assemble(stage, final, artifact):
                 p = stage / name
                 entry = records[name]
                 kind = entry['content']
-                data = rewrite(source, kind, mapping) if kind in ('text', 'json', 'pyc', 'msgpack', 'launcher', 'utf16') else source
+                data = rewrite(source, kind, mapping) if kind in ('text', 'json', 'pyc', 'msgpack') else source
                 remove(p)
                 p.write_bytes(data)
-                if kind == 'uv-launcher':
-                    relocate_uv_launcher(p, mapping)
-                    data = p.read_bytes()
                 if kind == 'macho':
                     relocate_macho(p, mapping)
                     data = p.read_bytes()
@@ -468,21 +315,11 @@ def assemble(stage, final, artifact):
         raise ValueError('Incomplete home overlay')
     for name, entry in records.items():
         p = stage / name
-        if entry['type'] in ('link', 'junction'):
+        if entry['type'] == 'link':
             remove(p)
-            target = replace(entry['to'], path_forms(mapping) if WIN else mapping)
-            if entry['type'] == 'junction':
-                # Pinokio makes this link with Node. Its final target becomes
-                # visible only at commit time, after the staged bin is renamed.
-                node = stage / PREFIX / 'node.exe'
-                create = "require('node:fs').symlinkSync(process.argv[1], process.argv[2], 'junction')"
-                subprocess.run([node, '-e', create, '--', target, str(p)], check=True)
-            else:
-                p.symlink_to(target, target_is_directory=entry.get('directory', False))
+            p.symlink_to(replace(entry['to'], mapping))
         elif entry['type'] == 'hardlink':
             original = stage / entry['to']
-            # The Windows base archive already reconstitutes its native hard
-            # links. Loaded DLLs share those inodes with the package cache.
             if not p.is_symlink() and p.is_file() and p.samefile(original):
                 continue
             remove(p)
@@ -526,11 +363,9 @@ def assemble(stage, final, artifact):
             # group. lchmod preserves the Conda cache mode inside the sandbox.
             os.chmod(p, entry['mode'], follow_symlinks=False)
             os.utime(p, ns=timestamps, follow_symlinks=False)
-        elif entry['type'] not in ('link', 'junction'):
+        elif entry['type'] != 'link':
             os.utime(p, ns=timestamps)
             os.chmod(p, entry['mode'])
-        elif WIN:
-            windows_link_time(p, entry['mtime'])
         else:
             # On Linux link permissions are ordinarily fixed at 0777.
             if stat.S_IMODE(p.lstat().st_mode) != entry['mode']:
@@ -544,7 +379,7 @@ def assemble(stage, final, artifact):
         seen.add(name)
         st = p.lstat()
         kind = entry['type']
-        actual = 'junction' if junction(st) else KINDS[stat.S_IFMT(st.st_mode)]
+        actual = KINDS[stat.S_IFMT(st.st_mode)]
         if actual != ('file' if kind == 'hardlink' else kind) or stat.S_IMODE(st.st_mode) != entry['mode']:
             raise ValueError(f'{name}: expected {kind} mode {entry["mode"]:o}, found {actual} mode {stat.S_IMODE(st.st_mode):o}')
         if kind == 'file' and st.st_nlink > 1:
@@ -554,7 +389,7 @@ def assemble(stage, final, artifact):
             file_inodes.add(inode)
         if entry.get('attributes') and attributes(p)[0] != entry['attributes']:
             raise ValueError(f'Wrong extended attributes: {name}')
-        if kind in ('link','junction') and os.path.normcase(os.readlink(p)) != os.path.normcase(replace(entry['to'], path_forms(mapping) if WIN else mapping)):
+        if kind == 'link' and os.readlink(p) != replace(entry['to'], mapping):
             raise ValueError(f'Wrong link: {name}')
         if kind == 'hardlink' and not p.samefile(stage / entry['to']):
             raise ValueError(f'Wrong hard link: {name}')

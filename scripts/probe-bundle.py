@@ -100,7 +100,7 @@ def package_windows_tools(env):
     lock = ART/"helper.txt"
     lock.write_bytes(subprocess.check_output([helper,"-I","-m","pip","freeze"],env=env))
     run("helper-wheels",[python_at(PREFIX),"-I","-m","pip","--isolated","download","--only-binary=:all:",
-        "--no-deps","-r",lock,"-d",ART/"wheels"],env)
+        "--no-deps","-r",lock,"-d",ART/"wheels"],dict(env,PIP_CONFIG_FILE=os.devnull),timeout=180)
     with tarfile.open(ART/"windows-tools.tar.gz","w:gz",compresslevel=3) as archive:
         for name in (wheel, "bin/npm", "bin/py", "prototype"):
             archive.add(SOURCE/name, name, filter=lambda entry: None if entry.name == "bin/py/env" else entry)
@@ -132,11 +132,11 @@ def build():
         seed = json.loads((ENGINE/"system/pip_seed.json").read_bytes())
         if hashlib.sha256((PREFIX.parent/seed["filename"]).read_bytes()).hexdigest() != seed["sha256"]:
             raise RuntimeError("Cached pip seed differs from the published engine")
+    if WIN:
+        stock["engine"] = env["PINOKIOD_VERSION"]
     (ART/"stock.json").write_text(json.dumps(stock))
     build_runtime(lock,env)
     if WIN:
-        stock["engine"] = env["PINOKIOD_VERSION"]
-        (ART/"stock.json").write_text(json.dumps(stock))
         package_windows_tools(env)
     else:
         shutil.copy2(SCRIPTS/"home-image.py",ART/"home-image.py")
