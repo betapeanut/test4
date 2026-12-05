@@ -4,9 +4,9 @@ const fs = require('node:fs/promises')
 const path = require('node:path')
 const { spawn } = require('node:child_process')
 
-function run(cmd, args, env, progress) {
+function run(cmd, args, env, progress, options = {}) {
   return new Promise((resolve, reject) => {
-    const child = spawn(cmd, args, { env, stdio: ['ignore', 'pipe', 'pipe'] })
+    const child = spawn(cmd, args, { env, stdio: ['ignore', 'pipe', 'pipe'], ...options })
     let tail = ''
     for (const stream of [child.stdout, child.stderr]) stream.on('data', data => {
       tail = (tail + data).slice(-1800)
@@ -15,6 +15,44 @@ function run(cmd, args, env, progress) {
     child.once('error', reject)
     child.once('close', (code, signal) => code === 0 ? resolve() : reject(new Error(tail || `Restore stopped with ${signal || code}`)))
   })
+}
+
+async function installWindows({ target, artifact, stage, engine, env, progress }) {
+  const bin = path.join(target, 'bin')
+  const prefix = path.join(bin, 'miniforge')
+  const python = path.join(prefix, 'python.exe')
+  const { PIP_WHEEL } = require(path.join(engine, 'kernel/bin/conda-pins'))
+  const { runPipSeedRepair } = require(path.join(engine, 'kernel/bin/conda-meta'))
+  const Conda = require(path.join(engine, 'kernel/bin/conda'))
+  const wheel = path.join(bin, PIP_WHEEL.filename)
+  progress('Installing the bundled Conda packages…\n')
+  // NSIS requires /D to be last and unquoted, including paths with spaces.
+  await run(path.join(artifact, 'runtime.exe'), ['/S', '/InstallationType=JustMe', '/NoRegistry=1',
+    '/RegisterPython=0', '/KeepPkgCache=1', '/D=' + prefix], env, progress,
+  { windowsHide: true, windowsVerbatimArguments: true })
+
+  progress('Setting up the Pinokio tools…\n')
+  const runtimeEnv = { ...env, PATH: [prefix, path.join(prefix, 'Library/bin'), path.join(prefix, 'Scripts'), env.PATH].join(path.delimiter),
+    PIP_REQUIRE_VIRTUALENV: 'false', PIP_NO_INDEX: '1' }
+  await runPipSeedRepair(prefix, wheel)
+  await run(python, ['-I', '-m', 'pip', '--isolated', 'install', '--no-index', wheel], runtimeEnv, progress)
+  await fs.copyFile(python, path.join(prefix, 'python3.exe'))
+  const conda = new Conda()
+  conda.kernel = {
+    platform: 'win32', homedir: target, path: name => path.join(name === 'condarc' ? stage : target, name),
+    bin: { path: name => path.join(bin, name) },
+    exists: async name => Boolean(await stat(path.join(target, name))),
+  }
+  await conda.init()
+
+  const helper = path.join(bin, 'py', 'env')
+  await run(python, ['-I', '-m', 'venv', helper], runtimeEnv, progress)
+  await run(path.join(helper, 'Scripts', 'python.exe'), ['-I', '-m', 'pip', '--isolated', 'install', '--no-index',
+    '--find-links', path.join(artifact, 'wheels'), '-r', path.join(artifact, 'helper.txt')], runtimeEnv, progress)
+  const npm = path.join(bin, 'npm')
+  const node = path.join(prefix, 'node.exe')
+  await run(await stat(node) ? node : path.join(prefix, 'Library/bin/node.exe'), [path.join(npm, 'node_modules/bluefairy/scripts/postinstall.mjs')],
+    { ...runtimeEnv, npm_config_global: 'true', npm_config_prefix: npm, BLUEFAIRY_HOME: path.join(bin, 'bluefairy') }, progress)
 }
 
 async function stat(file) {
@@ -47,6 +85,7 @@ async function restore({ home, engine, verify, beforeCommit = () => {}, progress
   const target = await fs.realpath(home)
   const artifact = __dirname
   const prefix = path.join(target, 'bin/miniforge')
+  const windows = process.platform === 'win32'
   if (process.platform === 'linux' && Buffer.byteLength(prefix) > 255) {
     throw new Error('Choose a shorter home path. The Linux runtime supports 255 bytes including /bin/miniforge.')
   }
@@ -57,20 +96,21 @@ async function restore({ home, engine, verify, beforeCommit = () => {}, progress
   try {
     await fs.mkdir(path.join(stage, 'bin'), { recursive: true })
     const env = { ...process.env, PINOKIOD_ROOT: engine, PINOKIOD_VERSION: require(path.join(engine, 'package.json')).version, CONDA_OFFLINE: 'true',
-      CONDA_REGISTER_ENVS: 'false', MAMBA_RELOCATE_PREFIX: prefix, PYTHONDONTWRITEBYTECODE: '1' }
+      CONDA_REGISTER_ENVS: 'false', PYTHONDONTWRITEBYTECODE: '1' }
     progress('Restoring the managed runtime…\n')
-    const stagedPrefix = path.join(stage, 'bin/miniforge')
-    if (process.platform === 'win32') {
+    if (windows) {
+      const { engine: expected } = JSON.parse(await fs.readFile(path.join(artifact, 'stock.json'), 'utf8'))
+      if (expected !== env.PINOKIOD_VERSION) throw new Error('This home was built for a different pinokiod version')
       const tar = path.join(process.env.SystemRoot, 'System32', 'tar.exe')
-      await run(tar, ['-xzf', path.toNamespacedPath(path.join(artifact, 'windows-home.tar.gz')), '-C', path.toNamespacedPath(stage)], env, progress)
-      env.PATH = [stagedPrefix, path.join(stagedPrefix, 'Library/bin'), env.PATH].join(path.delimiter)
+      await run(tar, ['-xzf', path.join(artifact, 'windows-tools.tar.gz'), '-C', stage], env, progress, { windowsHide: true })
     } else {
+      const stagedPrefix = path.join(stage, 'bin/miniforge')
+      env.MAMBA_RELOCATE_PREFIX = prefix
       const installer = process.platform === 'darwin' ? 'bootstrap.sh' : 'runtime.sh'
       await run('/bin/bash', [path.join(artifact, installer), '-b', '-p', stagedPrefix], env, progress)
+      await run(path.join(stagedPrefix, 'bin/python'), ['-I', '-B', path.join(artifact, 'home-image.py'),
+        'assemble', stage, target, artifact], env, progress)
     }
-    const python = path.join(stagedPrefix, process.platform === 'win32' ? 'python.exe' : 'bin/python')
-    await run(path.toNamespacedPath(python), ['-I', '-B', path.toNamespacedPath(path.join(artifact, 'home-image.py')),
-      'assemble', stage, target, path.toNamespacedPath(artifact)], env, progress)
     await beforeCommit()
     const bin = path.join(target, 'bin')
     const oldBin = await stat(bin)
@@ -78,13 +118,7 @@ async function restore({ home, engine, verify, beforeCommit = () => {}, progress
       throw new Error('Restore requires an empty tools directory.')
     }
     const moves = []
-    // Publish the complete toolchain as the last rename. An interruption before
-    // that point still leaves a fresh home eligible to retry.
-    for (const name of await fs.readdir(stage)) {
-      if (name !== 'bin') await additions(path.join(stage, name), path.join(target, name), name, moves)
-    }
-    moves.push('bin')
-    for (const name of moves) {
+    const move = async name => {
       const src = path.join(stage, name)
       const dest = path.join(target, name)
       if (name === 'bin' && oldBin) {
@@ -99,6 +133,16 @@ async function restore({ home, engine, verify, beforeCommit = () => {}, progress
       await fs.rename(src, dest)
       installed.push({ name, identity })
     }
+    if (windows) {
+      await move('bin')
+      await installWindows({ target, artifact, stage, engine, env, progress })
+      await beforeCommit()
+    }
+    for (const name of await fs.readdir(stage)) {
+      if (name !== 'bin') await additions(path.join(stage, name), path.join(target, name), name, moves)
+    }
+    if (!windows) moves.push('bin')
+    for (const name of moves) await move(name)
     await verify()
   } catch (err) {
     for (const { name, identity } of installed.reverse()) {
