@@ -186,8 +186,31 @@ def verify():
                                      env=env_at(target1,ROOT/"profiles"/target1.name),text=True).strip()
     assert Path(reported).samefile(first_prefix)
 
+def benchmark():
+    assert WIN and sums() == json.loads((ART / "digests.json").read_text())
+    node = shutil.which("node")
+    measurements = {}
+    for method in ("constructor", "scratch"):
+        home = ROOT / ("prebuilt" if method == "constructor" else "scratch")
+        home.mkdir()
+        env = env_at(home, ROOT / "profiles" / method)
+        env.pop("TMPDIR", None)
+        if method == "constructor":
+            env.update(CONDA_OFFLINE="true", PIP_NO_INDEX="1", HF_HUB_OFFLINE="1")
+        label = "live-" + method
+        run(label, [node, SCRIPTS / "probe-check.cjs", method, ART], env, timeout=1080)
+        for line in (ROOT / (label + ".log")).read_text(encoding="utf8", errors="replace").splitlines():
+            if line.startswith(("NATIVE_STAGE", "NATIVE_RESTORE_OK", "CONDA_PACKAGES", "BENCHMARK ", "TOOL ", "Verified all")):
+                print(line, flush=True)
+            if line.startswith("BENCHMARK "):
+                measurements[method] = json.loads(line.removeprefix("BENCHMARK "))["setupSeconds"]
+    report = f"| Method | Install and readiness check (s) |\n| --- | ---: |\n| Constructor | {measurements['constructor']:.2f} |\n| Scratch | {measurements['scratch']:.2f} |\n"
+    (ROOT / "timings.md").write_text(report)
+
+
 if __name__=="__main__":
     if sys.argv[1]=="build": build()
     elif sys.argv[1]=="verify": verify()
+    elif sys.argv[1]=="benchmark": benchmark()
     elif sys.argv[1]=="check": check(Path(sys.argv[2]),Path(sys.argv[3]))
     else: raise SystemExit("unknown probe mode")

@@ -22,7 +22,7 @@ if (`$principal.IsInRole([Security.Principal.WindowsBuiltInRole]::Administrator)
 Write-Output ('Receiver account ' + [Security.Principal.WindowsIdentity]::GetCurrent().Name)
 & '$python' '$work\scripts\probe-native.py' receiver
 if (`$LASTEXITCODE) { exit `$LASTEXITCODE }
-& '$python' '$work\scripts\probe-bundle.py' verify
+& '$python' '$work\scripts\probe-bundle.py' benchmark
 if (`$LASTEXITCODE) { exit `$LASTEXITCODE }
 Set-Content '$work\verified.txt' 'passed'
 exit 0
@@ -42,7 +42,7 @@ while (-not $proc.WaitForExit(30000)) {
 $proc.Refresh()
 Get-Content "$work\out.log" -Tail 90
 Get-Content "$work\err.log" -Tail 35
-if (!(Test-Path "$work\verified.txt")) { throw 'The standard-account process did not complete both restores' }
+if (!(Test-Path "$work\verified.txt")) { throw 'The standard-account process did not complete both setup tests' }
 $receipts = @(Select-String -Path "$work\out.log" -Pattern '^NATIVE_RESTORE_OK ')
-if ($receipts.Count -ne 2) { throw "Expected two successful native restores; saw $($receipts.Count)" }
+if ($receipts.Count -ne 2) { throw "Expected two successful setup checks; saw $($receipts.Count)" }
 Copy-Item "$work\timings.md" "$env:RUNNER_TEMP\native-receiver\timings.md"

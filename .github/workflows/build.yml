@@ -1,4 +1,4 @@
-name: Bootstrap release
+name: Benchmark Windows Constructor setup
 
 on:
   push:
@@ -27,15 +27,46 @@ jobs:
           echo "version=$version" >> "$GITHUB_OUTPUT"
           echo "engine=$engine" >> "$GITHUB_OUTPUT"
 
-  restore:
-    needs: version
-    strategy:
-      fail-fast: false
-      matrix:
-        include:
-          - { os: windows-2022,   asset: windows-x64-home-v1 }
-          - { os: windows-2025,   asset: windows-x64-home-v1 }
-    runs-on: ${{ matrix.os }}
+  bundle:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with: { persist-credentials: false }
+      - uses: actions/download-artifact@v4
+        with:
+          name: windows-x64-home-v1
+          run-id: 47399473266
+          github-token: ${{ github.token }}
+          path: candidate
+      - name: Assemble the previously built payload and tested restore scripts
+        run: |
+          python3 - <<'PYTHON'
+          import hashlib
+          import json
+          import shutil
+          from pathlib import Path
+          bundle = Path('candidate')
+          manifest = bundle / 'digests.json'
+          hashes = json.loads(manifest.read_text())
+          for name, expected in hashes.items():
+              with (bundle / name).open('rb') as source:
+                  assert hashlib.file_digest(source, 'sha256').hexdigest() == expected, name
+          for name in ('home-image.py', 'restore.cjs'):
+              asset_file = bundle / name
+              shutil.copyfile(Path('scripts') / name, asset_file)
+              hashes[name] = hashlib.sha256(asset_file.read_bytes()).hexdigest()
+          manifest.write_text(json.dumps(hashes))
+          PYTHON
+      - uses: actions/upload-artifact@v4
+        with:
+          name: windows-constructor-benchmark
+          path: candidate
+          compression-level: 0
+          if-no-files-found: error
+
+  benchmark:
+    needs: [version, bundle]
+    runs-on: windows-2022
     timeout-minutes: 60
     steps:
       - uses: actions/checkout@v4
@@ -48,25 +79,15 @@ jobs:
         run: node -e "require('node:fs').writeFileSync('download-start.txt', String(Date.now()))"
       - uses: actions/download-artifact@v4
         with:
-          name: ${{ matrix.asset }}
-          run-id: 47399473266
-          github-token: ${{ github.token }}
+          name: windows-constructor-benchmark
           path: ${{ runner.temp }}/native-receiver/asset
       - name: Report transfer time
         run: |
           node -e "const fs = require('node:fs'); const seconds = (Date.now() - Number(fs.readFileSync('download-start.txt'))) / 1000; fs.appendFileSync(process.env.GITHUB_STEP_SUMMARY, 'ZIP download and extraction took ' + seconds + ' seconds.\n\n'); console.log('Download and extraction (seconds)', seconds)"
-      - name: Test the revised verifier against the existing Constructor payload
-        shell: pwsh
-        run: |
-          $asset = Join-Path $env:RUNNER_TEMP 'native-receiver/asset'
-          Copy-Item scripts/home-image.py,scripts/restore.cjs $asset -Force
-          node -e "const fs=require('node:fs'); const path=require('node:path'); const a=process.argv[1]; const file=path.join(a,'digests.json'); const hashes=JSON.parse(fs.readFileSync(file)); for (const name of ['home-image.py','restore.cjs']) hashes[name]=require('node:crypto').createHash('sha256').update(fs.readFileSync(path.join(a,name))).digest('hex'); fs.writeFileSync(file,JSON.stringify(hashes));" $asset
       - name: Exercise the classic Windows path limit
-        if: matrix.os == 'windows-2022'
         shell: powershell
         run: Set-ItemProperty 'HKLM:\SYSTEM\CurrentControlSet\Control\FileSystem' LongPathsEnabled 0
-      - name: Restore on two drives as a standard Windows user
-        if: runner.os == 'Windows'
+      - name: Benchmark both methods as the same standard Windows user
         shell: powershell
         run: .\scripts\standard-receiver.ps1
       - name: Report setup times

@@ -27,10 +27,15 @@ function run(command,args) {
   return execFileSync(command,args,options).trim()
 }
 function canonical(p) { const value=fs.realpathSync(p);return win ? value.toLowerCase():value }
-function checkCondaSnapshot(artifact, Conda) {
+function checkCondaSnapshot(artifact, Conda, scratch) {
   const lockRows = text => text.split(/\r?\n/).filter(line => line.startsWith('https://')).map(line => line.replace('#sha256:', '#')).sort()
   const actual = run(bin(prefix,'conda'), ['list','--prefix',prefix,'--no-pip','--explicit','--sha256'])
-  assert.deepEqual(lockRows(actual),lockRows(fs.readFileSync(path.join(artifact,'explicit.txt'),'utf8')))
+  const actualPackages=lockRows(actual)
+  assert.ok(actualPackages.length > 0, 'Expected a populated Conda base')
+  const pinnedPackages=lockRows(fs.readFileSync(path.join(artifact,'explicit.txt'),'utf8'))
+  const exactPackageSet=JSON.stringify(actualPackages)===JSON.stringify(pinnedPackages)
+  console.log('CONDA_PACKAGES', JSON.stringify({count:actualPackages.length,exactPackageSet}))
+  if (!scratch) assert.deepEqual(actualPackages,pinnedPackages)
   assert.equal(canonical(path.join(home,'bin/miniconda')),canonical(prefix))
   const yaml = require(require.resolve('yaml', {paths:[engine]}))
   const config = yaml.parse(fs.readFileSync(path.join(home,'condarc'),'utf8'))
@@ -46,18 +51,14 @@ async function main() {
   let installerCalled = false
   const no=()=>{installerCalled = true; throw Error('Unexpected package installation during verification')}
   const Bin=pkg('kernel/bin'), Conda=pkg('kernel/bin/conda')
-  Bin.prototype.install=Bin.prototype.download=Bin.prototype.tryInstall=no
-  Conda.prototype.install=Conda.prototype.preparePipSeed=no
-  const live = process.argv[2] === 'live'
-  if (live && win) {
-    fs.writeFileSync(path.join(home, '.pinokio-place'), home)
-    await require(path.join(process.argv[3], 'restore.cjs')).restore({
-      home, engine, progress: text => process.stdout.write(text), verify: () => {}
-    })
-    console.log('NATIVE_RESTORE_OK diagnostic assembly', home)
-    return
+  const method = process.argv[2]
+  assert.ok(method === 'constructor' || method === 'scratch')
+  const scratch = method === 'scratch'
+  if (!scratch) {
+    Bin.prototype.install=Bin.prototype.download=Bin.prototype.tryInstall=no
+    Conda.prototype.install=Conda.prototype.preparePipSeed=no
   }
-  const phase = name => { if (live) console.log('NATIVE_STAGE',new Date().toISOString(),name) }
+  const phase = name => console.log('NATIVE_STAGE',new Date().toISOString(),method,name)
   const Server=pkg('server')
   const server=new Server({store:{store:{}},agent:'web',portal:'',newsfeed:''})
   server.port=43217
@@ -79,27 +80,31 @@ async function main() {
     assert.deepEqual(status.requirements.filter(r=>r.relevant && !r.installed).map(r=>r.name),[])
     assert.ok(!status.error && !status.install_required && !status.requirements_pending,'Incomplete dev preset')
   }
-  if (live) {
-    assert.equal(pkg('kernel/home_version').read(home),pkg('package.json').version)
-    new (pkg('kernel/grid'))().ensure(home)
-    const mark=fs.readFileSync(identity)
-    phase('restoring selected folder')
-    const start=performance.now()
-    await require(path.join(process.argv[3], 'restore.cjs')).restore({
-      home,engine,progress:s=>process.stdout.write(s),verify:async()=>{
-        if (win || process.platform === 'darwin') checkCondaSnapshot(process.argv[3], Conda)
-        await globalCheck()
-        await server.kernel.proto.init()
-        server.kernel.shell?.reset()
-      }
-    })
-    elapsed=(performance.now()-start)/1000
-    assert.deepEqual(fs.readFileSync(identity),mark)
-  } else {
+  assert.equal(pkg('kernel/home_version').read(home),pkg('package.json').version)
+  new (pkg('kernel/grid'))().ensure(home)
+  const mark=fs.readFileSync(identity)
+  const ready = async () => {
     await globalCheck()
+    await server.kernel.proto.init()
+    server.kernel.shell?.reset()
   }
+  phase('setting up the selected folder')
+  const start=performance.now()
+  if (scratch) {
+    await server.kernel.bin.install({params:{setup:'scratch',mode:'dev',home}}, message => {
+      if (message?.raw) process.stdout.write(message.raw)
+    })
+    await ready()
+  } else {
+    await require(path.join(process.argv[3], 'restore.cjs')).restore({
+      home,engine,progress:s=>process.stdout.write(s),verify:ready
+    })
+  }
+  elapsed=(performance.now()-start)/1000
+  assert.deepEqual(fs.readFileSync(identity),mark)
   const smokeStart=performance.now()
-  phase('running relocated tools')
+  phase('checking Conda and running the base tools')
+  checkCondaSnapshot(process.argv[3], Conda, scratch)
   assert.equal(canonical(path.join(home,'bin','miniconda')),canonical(prefix))
   const python=bin(prefix,'python')
   const info=JSON.parse(run(python,['-I','-c','import sys,ssl,sqlite3,pip,json; assert ssl.create_default_context().get_ca_certs(); print(json.dumps([sys.prefix,ssl.OPENSSL_VERSION,sqlite3.sqlite_version,pip.__version__]))']))
@@ -129,11 +134,8 @@ async function main() {
     assert.deepEqual([canonical(r[0]),canonical(r[1]),r[2]],[canonical(prefix),canonical(venv),expected])
   } finally { fs.rmSync(trial,{recursive:true,force:true}) }
   assert.equal(installerCalled, false)
-  if (live) {
-    const {scratchSeconds} = JSON.parse(fs.readFileSync(path.join(process.argv[3],'stock.json')))
-    console.log('MEASURE', JSON.stringify({target:home, scratchSeconds, restoreAndDevSeconds:elapsed,
-      smokeSeconds:(performance.now()-smokeStart)/1000}))
-  }
+  console.log('BENCHMARK', JSON.stringify({method,home,setupSeconds:elapsed,
+    smokeSeconds:(performance.now()-smokeStart)/1000}))
   console.log('NATIVE_RESTORE_OK', JSON.stringify({platform:process.platform,arch:process.arch,home,requirements:status.requirements.filter(r=>r.relevant).map(r=>r.name),python:info.slice(1)}))
 }
 main().then(()=>process.exit(0),e=>{console.error(e.stack);process.exit(1)})
