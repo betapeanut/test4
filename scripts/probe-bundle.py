@@ -54,6 +54,13 @@ def build_runtime(lock, env):
     if WIN:
         conf.update(register_python=False, keep_pkgs=True, menu_packages=[], check_path_spaces=False)
     elif not MAC:
+        # Pinokio's g++ stand-ins (cc, gcc, c++, g++) belong to no conda package, so the installer
+        # carries them as extra files; a restored home then needs nothing more before its first build.
+        for name in ("cc","gcc","c++","g++"):
+            standin=PREFIX/"bin"/name
+            if not standin.is_file() or b"PINOKIO_STAND_IN" not in standin.read_bytes()[:512]:
+                raise RuntimeError("The seeded home is missing Pinokio's stand-in "+name)
+            conf["extra_files"].append({str(standin):"bin/"+name})
         requirements=[]
         capacities=[]
         for record in (PREFIX/"conda-meta").glob("*.json"):

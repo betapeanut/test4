@@ -71,14 +71,24 @@ async function main() {
   phase('kernel ready')
   let elapsed
   let status
+  // A ready-made home doesn't carry these: Microsoft's compiler (msvc) stays out of the archive,
+  // the C++ runtime is part of Windows, and the nvcc stand-in is only for NVIDIA machines (on
+  // Windows built with that compiler). Pinokio's own restore check skips the same three
+  // (kernel/home-setup.js). The g++ stand-ins are in the archive and must be there. A fresh setup
+  // (scratch) must have every one.
+  const later = scratch ? [] : ['msvc', 'vcredist', 'cuda_ondemand']
   const globalCheck = async () => {
     phase('refreshing installed tools')
     const bin = server.kernel.bin
     await bin.refreshInstalled()
     phase('checking dev requirements')
     status = await bin.check({bin:bin.preset('dev')})
-    assert.deepEqual(status.requirements.filter(r=>r.relevant && !r.installed).map(r=>r.name),[])
-    assert.ok(!status.error && !status.install_required && !status.requirements_pending,'Incomplete dev preset')
+    const missing = status.requirements.filter(r=>r.relevant && !r.installed).map(r=>r.name)
+    if (missing.length && !scratch) console.log('SET UP AFTER RESTORE', missing.join(' '))
+    assert.deepEqual(missing.filter(name=>!later.includes(name)),[])
+    // The setup check counts those three as required while they are missing; with nothing
+    // missing it must require nothing.
+    assert.ok(!status.error && !status.requirements_pending && (!status.install_required || missing.length > 0),'Incomplete dev preset')
   }
   if (live) {
     assert.equal(pkg('kernel/home_version').read(home),pkg('package.json').version)
