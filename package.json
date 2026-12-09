@@ -1,6 +1,6 @@
 {
   "name": "pinokionet",
-  "version": "0.1.6",
+  "version": "0.1.7",
   "bin": {
     "pinokionet": "cli.js"
   },
@@ -15,6 +15,6 @@
     "url": "git+https://github.com/betapeanut/test4.git"
   },
   "dependencies": {
-    "pinokiod": "8.4.10"
+    "pinokiod": "8.4.11"
   }
 }
